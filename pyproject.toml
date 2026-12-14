@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "he2midi"
+version = "0.1.0"
+description = "Lightweight Windows tool that converts Hall Effect magnetic switch travel into customizable 0-127 MIDI CC signals."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "hidapi>=0.14.0",
+]
+
+[project.optional-dependencies]
+gui = [
+    "customtkinter>=5.2.0",
+]
+dev = [
+    "pyinstaller>=6.0.0",
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+he2midi = "he2midi.gui:run_gui"
+he2midi-cli = "he2midi.cli:run_cli"
+
+[tool.setuptools.packages.find]
+include = ["he2midi*"]
+exclude = ["tools*", "tests*"]
