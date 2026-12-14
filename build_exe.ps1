@@ -1,8 +1,19 @@
-# Build test Windows executables for he2midi (CLI + GUI)
+# Build Windows executables for he2midi (CLI + GUI)
 # Uses --noupx to avoid Windows Defender false positives.
 
+param(
+    [string]$Python = ""
+)
+
 $ErrorActionPreference = "Stop"
-$Python = ".\.venv\Scripts\python.exe"
+
+if (-not $Python) {
+    if (Test-Path ".\.venv\Scripts\python.exe") {
+        $Python = ".\.venv\Scripts\python.exe"
+    } else {
+        $Python = "python"
+    }
+}
 
 Write-Host "`n[1/2] Building he2midi-cli.exe (lightweight CLI, zero GUI deps)..." -ForegroundColor Cyan
 & $Python -m PyInstaller `
