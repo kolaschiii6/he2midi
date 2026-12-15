@@ -56,9 +56,9 @@ def _find_icon_path() -> Path | None:
     candidates: list[Path] = []
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
-        candidates.append(Path(meipass) / "icon.ico")
-    candidates.append(Path(__file__).resolve().parents[2] / "icon.ico")
-    candidates.append(Path.cwd() / "icon.ico")
+        candidates.append(Path(meipass) / "assets" / "icon.ico")
+    candidates.append(Path(__file__).resolve().parents[2] / "assets" / "icon.ico")
+    candidates.append(Path.cwd() / "assets" / "icon.ico")
     for p in candidates:
         if p.is_file():
             return p

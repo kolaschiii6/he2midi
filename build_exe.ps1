@@ -23,7 +23,7 @@ Write-Host "`n[1/2] Building he2midi-cli.exe (lightweight CLI, zero GUI deps)...
     --console `
     --noupx `
     --name he2midi-cli `
-    --icon icon.ico `
+    --icon assets/icon.ico `
     --exclude-module tkinter `
     --exclude-module customtkinter `
     --exclude-module darkdetect `
@@ -41,8 +41,8 @@ Write-Host "`n[2/2] Building he2midi.exe (CustomTkinter GUI + tray)..." -Foregro
     --windowed `
     --noupx `
     --name he2midi `
-    --icon icon.ico `
-    --add-data "icon.ico;." `
+    --icon assets/icon.ico `
+    --add-data "assets/icon.ico;assets" `
     --collect-data customtkinter `
     --exclude-module flet `
     --exclude-module mido `
