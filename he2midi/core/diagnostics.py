@@ -114,13 +114,18 @@ def format_travel_readout(
     raw_unit: str,
     *,
     ascii_only: bool = False,
+    fixed_width: bool = False,
 ) -> str:
     """Unit-aware travel readout: shows '%' always and 'µm' only when raw_unit == 'um'."""
     clamped = max(0.0, min(1.0, float(normalized_travel)))
     pct = int(round(clamped * 100))
     if raw_unit == "um":
         unit_text = "um" if ascii_only else "µm"
+        if fixed_width:
+            return f"{pct:3d}% ({raw_value:4.0f} {unit_text})"
         return f"{pct}% ({raw_value:.0f} {unit_text})"
+    if fixed_width:
+        return f"{pct:3d}%"
     return f"{pct}%"
 
 
@@ -412,6 +417,28 @@ def collect_diagnostics_report(
 
     devices = collect_devices_report(device_manager, platform=plat)
 
+    sdk_backend = device_manager.get_backend("wooting_sdk")
+    if sdk_backend is None:
+        wooting_sdk_info: dict[str, Any] = {
+            "enabled": False,
+            "probed": False,
+            "available": False,
+            "initialised": False,
+            "library_path": "",
+            "error": "",
+        }
+    else:
+        status_fn = getattr(sdk_backend, "status_summary", None)
+        summary = status_fn() if callable(status_fn) else {}
+        wooting_sdk_info = {
+            "enabled": True,
+            "probed": bool(summary.get("probed", False)),
+            "available": bool(summary.get("available", False)),
+            "initialised": bool(summary.get("initialised", False)),
+            "library_path": str(summary.get("library_path", "")),
+            "error": str(summary.get("error", "")),
+        }
+
     transport = hid_transport if hid_transport is not None else HidApiTransport()
     hidapi_ok = True
     hidapi_error = ""
@@ -476,6 +503,7 @@ def collect_diagnostics_report(
             "total_interfaces": raw_hid_count,
             "vendor_interfaces": vendor_hid_interfaces,
         },
+        "wooting_sdk": wooting_sdk_info,
         "devices": devices,
         "warnings": warnings,
     }

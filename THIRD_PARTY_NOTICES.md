@@ -108,7 +108,7 @@ SOFTWARE.
 
 ---
 
-## Application Icon Artwork (`assets/icon.ico`)
+## Application Icon Artwork (`assets/icon.ico`, `assets/icon.png`)
 
 - **Character:** Lyrica Prismriver depicted on the application icon
 - **Rights Holder:** ZUN / Team Shanghai Alice

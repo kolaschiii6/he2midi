@@ -35,9 +35,16 @@ jobs:
         shell: pwsh
         run: ./build_exe.ps1 -Python python
 
-      - name: Smoke-test CLI executable
+      - name: Smoke-test frozen CLI executable
         shell: pwsh
-        run: ./dist/he2midi-cli.exe --help
+        run: |
+          ./dist/he2midi-cli.exe --help
+          ./dist/he2midi-cli.exe --version
+          ./dist/he2midi-cli.exe diagnose
+          $diag = (./dist/he2midi-cli.exe diagnose --json) | ConvertFrom-Json
+          if (-not $diag.hid.ok) { throw "hidapi failed in frozen CLI: $($diag.hid.error)" }
+          if ($diag.registered_hid_protocols.Count -lt 8) { throw "Expected >= 8 HID protocols, got $($diag.registered_hid_protocols.Count)" }
+          Get-Item dist/he2midi-cli.exe, dist/he2midi.exe | Select-Object Name, @{Name="SizeMB";Expression={[math]::Round($_.Length / 1MB, 2)}}
 
       - name: Generate SHA-256 checksums
         shell: pwsh

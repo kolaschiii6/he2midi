@@ -21,12 +21,22 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Delete saved config.json and start fresh with default settings.",
     )
+    parser.add_argument(
+        "--no-wooting-sdk",
+        action="store_true",
+        help="Disable optional Tier 2 host Wooting Analog SDK probing.",
+    )
     args, remainder = parser.parse_known_args(argv)
 
     if args.cli:
         from he2midi.cli import run_cli
 
-        cli_argv = (["--reset-config"] if args.reset_config else []) + remainder
+        cli_argv: list[str] = []
+        if args.reset_config:
+            cli_argv.append("--reset-config")
+        if args.no_wooting_sdk:
+            cli_argv.append("--no-wooting-sdk")
+        cli_argv.extend(remainder)
         raise SystemExit(run_cli(cli_argv))
 
     if remainder:
@@ -38,10 +48,14 @@ def main(argv: list[str] | None = None) -> None:
         print(f"[GUI] CustomTkinter unavailable ({exc}); falling back to CLI mode.")
         from he2midi.cli import run_cli
 
-        cli_argv = ["--reset-config"] if args.reset_config else []
+        cli_argv = []
+        if args.reset_config:
+            cli_argv.append("--reset-config")
+        if args.no_wooting_sdk:
+            cli_argv.append("--no-wooting-sdk")
         raise SystemExit(run_cli(cli_argv))
 
-    run_gui(reset_config=args.reset_config)
+    run_gui(reset_config=args.reset_config, no_wooting_sdk=args.no_wooting_sdk)
 
 
 if __name__ == "__main__":

@@ -161,19 +161,28 @@ def _run_calibration_wizard(engine: MidiEngine) -> bool:
     return ok
 
 
-def _format_raw_readout(raw_value: float, raw_unit: str) -> str:
-    if raw_unit == "um":
-        return f" ({raw_value:4.0f}um)"
-    return ""
+def _format_bar(fraction: float, bar_len: int) -> str:
+    clamped = max(0.0, min(1.0, float(fraction)))
+    filled = int(round(clamped * bar_len))
+    return "#" * filled + "-" * (bar_len - filled)
 
 
-def _format_meter_line(snap: EngineSnapshot, cfg: AppConfig, max_width: int) -> str:
-    """Build the live travel/CC meter line sized strictly to fit within max_width."""
+def _format_meter_lines(snap: EngineSnapshot, cfg: AppConfig, max_width: int) -> list[str]:
+    """Build the 3-line live HUD (header + real Travel bar + curved MIDI CC bar), strictly <= max_width."""
     binding = cfg.active_binding
-    gate_str = f" | Gate:{snap.gate_value:3d}" if binding.dsp.gate_enabled else ""
+    mode_str = " | Latch" if binding.dsp.mode == "latch" else ""
     inv_str = " INV" if binding.dsp.invert else ""
+    gate_str = f" | Gate CC#{binding.dsp.gate_cc}:{snap.gate_value:3d}" if binding.dsp.gate_enabled else ""
     unit = snap.raw_unit or binding.source.raw_unit
-    travel_str = format_travel_readout(snap.normalized_travel, snap.raw_value, unit, ascii_only=True)
+    travel_val = format_travel_readout(
+        snap.normalized_travel,
+        snap.raw_value,
+        unit,
+        ascii_only=True,
+        fixed_width=True,
+    )
+    cc_val = f"{snap.cc_value:3d}"
+
     key_tag = (
         snap.key_label
         or binding.source.key_label
@@ -182,43 +191,49 @@ def _format_meter_line(snap: EngineSnapshot, cfg: AppConfig, max_width: int) -> 
     )
     dev_tag = snap.device_name or snap.input_backend or "none"
 
-    prefix = (
-        f"[{dev_tag} | {key_tag}] "
-        f"Travel:{travel_str} | "
-        f"CC#{binding.midi.cc_number:02d}(Ch{binding.midi.channel}): {snap.cc_value:3d} "
-    )
-    suffix = f" ({binding.dsp.curve}{inv_str}{gate_str})"
+    header = f"[{dev_tag} | {key_tag}] ({binding.dsp.curve}{mode_str}{inv_str}{gate_str})"
 
-    # Reserve 2 chars for '[' and ']' around the bar
-    avail_bar = max_width - len(prefix) - len(suffix) - 2
+    travel_label = "Travel"
+    cc_label = f"MIDI CC #{binding.midi.cc_number} (Ch {binding.midi.channel})"
+    label_w = max(len(travel_label), len(cc_label))
+
+    # Reserve constant width for right-hand readout so changing um / % digits never shift the bars
+    val_w = 14 if unit == "um" else 4
+    avail_bar = max_width - label_w - 4 - val_w  # 4 chars for " [" and "] "
+
+    if avail_bar < 6:
+        travel_label = "Trv"
+        cc_label = f"CC#{binding.midi.cc_number:02d}(Ch{binding.midi.channel})"
+        label_w = max(len(travel_label), len(cc_label))
+        avail_bar = max_width - label_w - 4 - val_w
+
     if avail_bar >= 6:
-        bar_len = min(24, avail_bar)
-        filled = int(round((snap.cc_value / 127.0) * bar_len))
-        bar = "#" * filled + "-" * (bar_len - filled)
-        line = f"{prefix}[{bar}]{suffix}"
+        bar_len = min(30, avail_bar)
+        travel_bar = _format_bar(snap.normalized_travel, bar_len)
+        cc_bar = _format_bar(snap.cc_value / 127.0, bar_len)
+        line_travel = f"{travel_label:<{label_w}} [{travel_bar}] {travel_val}"
+        line_cc = f"{cc_label:<{label_w}} [{cc_bar}] {cc_val}"
     else:
-        # Compact layout for narrow terminal windows
-        compact = (
-            f"Trv:{travel_str} | CC#{binding.midi.cc_number:02d}(Ch{binding.midi.channel}):"
-            f"{snap.cc_value:3d} ({binding.dsp.curve}{inv_str}{gate_str})"
-        )
-        line = compact
+        line_travel = f"{travel_label:<{label_w}} {travel_val}"
+        line_cc = f"{cc_label:<{label_w}} {cc_val}"
 
-    return line[:max_width]
+    return [header[:max_width], line_travel[:max_width], line_cc[:max_width]]
 
 
-def _render_hud(meter_line: str, status_line: str, max_width: int, initialized: bool) -> None:
-    """Render a persistent 2-line HUD in-place (Line 1: meter, Line 2: status/toast)."""
+def _render_hud(meter_lines: list[str], status_line: str, max_width: int, initialized: bool) -> None:
+    """Render a persistent multi-line HUD in-place (meter lines + bottom status/toast line)."""
     safe_status = status_line[:max_width]
+    body = "\n".join(f"\x1b[2K{line[:max_width]}" for line in meter_lines)
     if initialized:
-        sys.stdout.write(f"\r\x1b[1A\x1b[2K{meter_line}\n\x1b[2K{safe_status}")
+        up = len(meter_lines)
+        sys.stdout.write(f"\r\x1b[{up}A{body}\n\x1b[2K{safe_status}")
     else:
-        sys.stdout.write(f"\x1b[2K{meter_line}\n\x1b[2K{safe_status}")
+        sys.stdout.write(f"{body}\n\x1b[2K{safe_status}")
     sys.stdout.flush()
 
 
 def _prompt_on_status_line(prompt: str) -> str:
-    """Show an inline input prompt on Line 2 without disturbing Line 1."""
+    """Show an inline input prompt on the bottom status line without disturbing the meter lines above."""
     sys.stdout.write(f"\r\x1b[2K\x1b[?25h{prompt}")
     sys.stdout.flush()
     if sys.platform != "win32" and sys.stdin.isatty():
@@ -249,11 +264,14 @@ def _prompt_on_status_line(prompt: str) -> str:
 def run_devices_command(
     *,
     as_json: bool = False,
+    no_wooting_sdk: bool = False,
     device_manager: DeviceManager | None = None,
     stream: TextIO | None = None,
 ) -> int:
     out = stream if stream is not None else sys.stdout
     cfg, _ = AppConfig.load()
+    if no_wooting_sdk:
+        cfg.backends.enable_wooting_sdk = False
     manager = device_manager if device_manager is not None else create_default_device_manager(cfg.backends)
     entries = collect_devices_report(manager)
 
@@ -287,6 +305,7 @@ def run_devices_command(
 def run_diagnose_command(
     *,
     as_json: bool = False,
+    no_wooting_sdk: bool = False,
     device_manager: DeviceManager | None = None,
     midi: MidiOutputBackend | None = None,
     hid_transport: HidTransport | None = None,
@@ -294,6 +313,8 @@ def run_diagnose_command(
 ) -> int:
     out = stream if stream is not None else sys.stdout
     cfg, _ = AppConfig.load()
+    if no_wooting_sdk:
+        cfg.backends.enable_wooting_sdk = False
     manager = device_manager if device_manager is not None else create_default_device_manager(cfg.backends)
     midi_backend = midi if midi is not None else create_midi_backend()
     report = collect_diagnostics_report(manager, midi_backend, hid_transport=hid_transport)
@@ -321,6 +342,15 @@ def run_diagnose_command(
         f"HIDAPI      : {hid_status} "
         f"({hid_info['total_interfaces']} total, {len(hid_info['vendor_interfaces'])} vendor 0xFF00+ interfaces)\n"
     )
+
+    sdk_info = report.get("wooting_sdk") or {}
+    if not sdk_info.get("enabled", False):
+        out.write("Wooting SDK : disabled (--no-wooting-sdk or config)\n")
+    elif sdk_info.get("available"):
+        out.write(f"Wooting SDK : active ({sdk_info.get('library_path') or 'host library'})\n")
+    else:
+        reason = sdk_info.get("error") or "not installed (optional Tier 2)"
+        out.write(f"Wooting SDK : unavailable ({reason})\n")
 
     midi_info = report["midi"]
     out.write(
@@ -423,6 +453,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Delete saved config.json and start fresh with default settings.",
     )
+    parser.add_argument(
+        "--no-wooting-sdk",
+        action="store_true",
+        dest="no_wooting_sdk",
+        help="Disable optional Tier 2 host Wooting Analog SDK probing.",
+    )
 
     subparsers = parser.add_subparsers(dest="command")
 
@@ -436,6 +472,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="as_json",
         help="Output device list as machine-readable JSON.",
     )
+    p_devices.add_argument(
+        "--no-wooting-sdk",
+        action="store_true",
+        dest="sub_no_wooting_sdk",
+        help="Disable optional Tier 2 host Wooting Analog SDK probing.",
+    )
 
     p_diagnose = subparsers.add_parser(
         "diagnose",
@@ -446,6 +488,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         dest="as_json",
         help="Output diagnostic report as machine-readable JSON.",
+    )
+    p_diagnose.add_argument(
+        "--no-wooting-sdk",
+        action="store_true",
+        dest="sub_no_wooting_sdk",
+        help="Disable optional Tier 2 host Wooting Analog SDK probing.",
     )
 
     p_capture = subparsers.add_parser(
@@ -501,11 +549,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def run_cli(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    no_wooting_sdk = bool(getattr(args, "no_wooting_sdk", False) or getattr(args, "sub_no_wooting_sdk", False))
 
     if args.command == "devices":
-        return run_devices_command(as_json=args.as_json)
+        return run_devices_command(as_json=args.as_json, no_wooting_sdk=no_wooting_sdk)
     if args.command == "diagnose":
-        return run_diagnose_command(as_json=args.as_json)
+        return run_diagnose_command(as_json=args.as_json, no_wooting_sdk=no_wooting_sdk)
     if args.command == "capture":
         return run_capture_command(
             vid=args.vid,
@@ -528,6 +577,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             print("[CONFIG] Reset: no existing config found, starting with defaults.")
 
     cfg, existed = AppConfig.load()
+    if no_wooting_sdk:
+        cfg.backends.enable_wooting_sdk = False
     engine = MidiEngine(cfg)
 
     _setup_midi(engine)
@@ -574,8 +625,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 if status_msg and status_until > 0 and now > status_until:
                     status_msg = ""
 
-                meter = _format_meter_line(engine.snapshot, cfg, max_width)
-                _render_hud(meter, status_msg, max_width, hud_initialized)
+                meter_lines = _format_meter_lines(engine.snapshot, cfg, max_width)
+                _render_hud(meter_lines, status_msg, max_width, hud_initialized)
                 hud_initialized = True
 
                 binding = cfg.active_binding
@@ -585,19 +636,19 @@ def run_cli(argv: list[str] | None = None) -> int:
                         break
                     elif ch == "b":
                         set_status("[BIND] Press any Hall Effect key firmly (locks automatically)...", ttl=0)
-                        _render_hud(meter, status_msg, max_width, hud_initialized)
+                        _render_hud(meter_lines, status_msg, max_width, hud_initialized)
                         ok, msg = engine.bind_key(duration_sec=10.0, auto_lock_delta=SMART_BIND_AUTO_LOCK_DELTA)
                         if ok:
                             cfg.save()
                         set_status(f"[BIND] {msg}", ttl=6.0)
                     elif ch == "l":
                         set_status("[MIDI] Sending Learn Sweep (0 -> 127 -> 0)...", ttl=0)
-                        _render_hud(meter, status_msg, max_width, hud_initialized)
+                        _render_hud(meter_lines, status_msg, max_width, hud_initialized)
                         engine.trigger_learn_sweep()
                         set_status("[MIDI] Learn Sweep sent (0 -> 127 -> 0).")
                     elif ch == "c":
                         set_status("[CALIBRATION] Press switch ALL THE WAY DOWN & release (4s)...", ttl=0)
-                        _render_hud(meter, status_msg, max_width, hud_initialized)
+                        _render_hud(meter_lines, status_msg, max_width, hud_initialized)
                         ok, msg = engine.calibrate_range(duration_sec=4.0)
                         if ok:
                             cfg.save()
@@ -641,7 +692,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                             "[CONFIG] Reset all settings to defaults & re-bind? Press [Y] to confirm...",
                             ttl=0,
                         )
-                        _render_hud(meter, status_msg, max_width, hud_initialized)
+                        _render_hud(meter_lines, status_msg, max_width, hud_initialized)
                         confirm = _read_key_blocking()
                         if confirm == "y":
                             AppConfig.delete()
@@ -652,7 +703,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                             smooth_idx = 1
                             set_status("[CONFIG] Reset! Press any Hall Effect key firmly to bind...", ttl=0)
                             _render_hud(
-                                _format_meter_line(engine.snapshot, cfg, max_width),
+                                _format_meter_lines(engine.snapshot, cfg, max_width),
                                 status_msg,
                                 max_width,
                                 hud_initialized,
