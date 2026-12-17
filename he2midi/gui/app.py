@@ -13,10 +13,9 @@ import webbrowser
 import customtkinter as ctk
 
 from .. import __version__
-from ..core.config import PRESETS, AppConfig
+from ..core.config import PRESETS, AppConfig, legacy_channel_index_from_source
 from ..core.engine import MidiEngine
-from ..core.midi_winmm import list_output_ports
-from .tray import Win32TrayIcon
+from .tray import create_tray_icon
 
 _CURVE_LABELS = {
     "linear": "Linear",
@@ -52,16 +51,19 @@ _SEG_TEXT_UNSEL = ("#374151", "#D1D5DB")
 
 
 def _find_icon_path() -> Path | None:
-    """Locate icon.ico whether running from source or a bundled executable."""
-    candidates: list[Path] = []
+    """Locate platform-appropriate app icon (.ico on Windows, .png/.ico elsewhere)."""
+    filenames = ("icon.ico",) if sys.platform == "win32" else ("icon.png", "icon.ico")
+    roots: list[Path] = []
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
-        candidates.append(Path(meipass) / "assets" / "icon.ico")
-    candidates.append(Path(__file__).resolve().parents[2] / "assets" / "icon.ico")
-    candidates.append(Path.cwd() / "assets" / "icon.ico")
-    for p in candidates:
-        if p.is_file():
-            return p
+        roots.append(Path(meipass) / "assets")
+    roots.append(Path(__file__).resolve().parents[2] / "assets")
+    roots.append(Path.cwd() / "assets")
+    for filename in filenames:
+        for root in roots:
+            candidate = root / filename
+            if candidate.is_file():
+                return candidate
     return None
 
 
@@ -146,10 +148,11 @@ class He2MidiApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         # Set Windows AppUserModelID so the taskbar uses our custom icon.ico
-        try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("he2midi.app")
-        except Exception:
-            pass
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("he2midi.app")
+            except Exception:
+                pass
 
         super().__init__()
         self.title(f"he2midi v{__version__}")
@@ -157,6 +160,7 @@ class He2MidiApp(ctk.CTk):
         self.minsize(500, 600)
         self.configure(fg_color=_BG_APP)
         self._closing = False
+        self._icon_photo: tk.PhotoImage | None = None
 
         self._apply_window_icon()
 
@@ -164,7 +168,7 @@ class He2MidiApp(ctk.CTk):
         self._busy = False
         self._syncing_ui = False
         self._in_tray = False
-        self._tray = Win32TrayIcon(
+        self._tray = create_tray_icon(
             tooltip=f"he2midi v{__version__} — Running in background",
             icon_path=_find_icon_path(),
             on_restore=lambda: self.after(0, self._restore_from_tray),
@@ -185,16 +189,23 @@ class He2MidiApp(ctk.CTk):
             return
         icon_str = str(icon_path)
 
-        def _set() -> None:
-            if not self._closing:
-                try:
-                    self.iconbitmap(icon_str)
-                except Exception:
-                    pass
+        if sys.platform == "win32" and icon_path.suffix.lower() == ".ico":
+            def _set_win() -> None:
+                if not self._closing:
+                    try:
+                        self.iconbitmap(icon_str)
+                    except Exception:
+                        pass
 
-        _set()
-        # Re-apply after CTk's delayed default icon hook (~200ms) on Windows
-        self.after(250, _set)
+            _set_win()
+            # Re-apply after CTk's delayed default icon hook (~200ms) on Windows
+            self.after(250, _set_win)
+        elif icon_path.suffix.lower() == ".png":
+            try:
+                self._icon_photo = tk.PhotoImage(file=icon_str)
+                self.iconphoto(True, self._icon_photo)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ UI Build
     def _build_ui(self) -> None:
@@ -581,7 +592,8 @@ class He2MidiApp(ctk.CTk):
     def _init_hardware(self) -> None:
         self._refresh_midi_ports()
 
-        if self._config_existed and self.cfg.input.raw_max > self.cfg.input.raw_min:
+        binding = self.cfg.active_binding
+        if self._config_existed and binding.source.raw_max > binding.source.raw_min:
             if self.engine.connect_input():
                 self._update_input_label()
                 self._set_status("Connected and running.")
@@ -595,36 +607,47 @@ class He2MidiApp(ctk.CTk):
         self.engine.start()
 
     def _refresh_midi_ports(self) -> None:
-        ports = list_output_ports()
-        names = [name for _, name in ports]
-        has_virtual = any("loopmidi" in n.lower() or "he2midi" in n.lower() for n in names)
+        ports = self.engine.midi.list_ports()
+        names = [port.name for port in ports]
+        has_virtual = self.engine.midi.supports_virtual_port or any(
+            "loopmidi" in n.lower() or "he2midi" in n.lower() for n in names
+        )
 
         if has_virtual:
             self.loopmidi_banner.grid_forget()
         else:
             self.loopmidi_banner.grid(row=1, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 6))
 
+        if self.engine.connect_midi():
+            active_name = self.engine.snapshot.midi_port_name
+            display_names = names if active_name in names else [active_name, *names]
+            self.midi_port_menu.configure(values=display_names or ["No MIDI ports"])
+            self.midi_port_var.set(active_name)
+            self._set_status(f"MIDI connected: {active_name}")
+            return
+
         if not names:
             self.midi_port_menu.configure(values=["No MIDI ports"])
             self.midi_port_var.set("No MIDI ports")
-            self._set_status("No Windows MIDI output ports found.")
+            self._set_status("No MIDI output ports found.")
             return
 
         self.midi_port_menu.configure(values=names)
-        if self.engine.connect_midi():
-            self.midi_port_var.set(self.engine.snapshot.midi_port_name)
-            self._set_status(f"MIDI connected: {self.engine.snapshot.midi_port_name}")
+        self.midi_port_var.set(names[0])
+        if self.engine.midi.supports_virtual_port:
+            self._set_status("Choose a MIDI output port to connect.")
         else:
-            self.midi_port_var.set(names[0])
             self._set_status("No loopMIDI port selected. Choose a port or open loopMIDI.")
 
     def _update_input_label(self) -> None:
         snap = self.engine.snapshot
+        binding = self.cfg.active_binding
         if snap.input_connected:
+            key_label = binding.source.key_label or f"key {legacy_channel_index_from_source(binding.source)}"
             self.input_info_label.configure(
                 text=(
-                    f"Input: {snap.input_backend} · key {self.cfg.input.channel_index} "
-                    f"(range {self.cfg.input.raw_min:.0f}–{self.cfg.input.raw_max:.0f})"
+                    f"Input: {snap.input_backend} · {key_label} "
+                    f"(range {binding.source.raw_min:.0f}–{binding.source.raw_max:.0f})"
                 )
             )
         else:
@@ -634,24 +657,25 @@ class He2MidiApp(ctk.CTk):
     def _sync_ui_from_config(self) -> None:
         self._syncing_ui = True
         try:
+            binding = self.cfg.active_binding
             self.theme_seg.set(_THEME_LABELS.get(self.cfg.ui.theme, "System"))
-            self.channel_var.set(str(self.cfg.midi.channel))
-            self.cc_var.set(str(self.cfg.midi.cc_number))
-            self.mode_seg.set(_MODE_LABELS.get(self.cfg.dsp.mode, "Continuous"))
-            self.curve_seg.set(_CURVE_LABELS.get(self.cfg.dsp.curve, "Linear"))
+            self.channel_var.set(str(binding.midi.channel))
+            self.cc_var.set(str(binding.midi.cc_number))
+            self.mode_seg.set(_MODE_LABELS.get(binding.dsp.mode, "Continuous"))
+            self.curve_seg.set(_CURVE_LABELS.get(binding.dsp.curve, "Linear"))
 
-            sm = max(0.0, min(30.0, float(self.cfg.dsp.smoothing_ms)))
+            sm = max(0.0, min(30.0, float(binding.dsp.smoothing_ms)))
             self.smooth_slider.set(sm)
             self.smooth_val_label.configure(text=f"{sm:.0f} ms")
 
-            dz = max(0.0, min(20.0, round(self.cfg.dsp.deadzone_start * 100.0)))
+            dz = max(0.0, min(20.0, round(binding.dsp.deadzone_start * 100.0)))
             self.dz_slider.set(dz)
             self.dz_val_label.configure(text=f"{dz:.0f}%")
 
-            self.invert_var.set(bool(self.cfg.dsp.invert))
-            self.gate_var.set(bool(self.cfg.dsp.gate_enabled))
-            self.gate_cc_var.set(str(self.cfg.dsp.gate_cc))
-            self.gate_cc_entry.configure(state="normal" if self.cfg.dsp.gate_enabled else "disabled")
+            self.invert_var.set(bool(binding.dsp.invert))
+            self.gate_var.set(bool(binding.dsp.gate_enabled))
+            self.gate_cc_var.set(str(binding.dsp.gate_cc))
+            self.gate_cc_entry.configure(state="normal" if binding.dsp.gate_enabled else "disabled")
         finally:
             self._syncing_ui = False
 
@@ -660,13 +684,18 @@ class He2MidiApp(ctk.CTk):
             return
 
         snap = self.engine.snapshot
+        binding = self.cfg.active_binding
         pct = int(round(snap.normalized_travel * 100))
-        self.travel_val_label.configure(text=f"{pct}% ({snap.raw_value:.0f} µm)")
+        unit = snap.raw_unit or binding.source.raw_unit
+        if unit == "um":
+            self.travel_val_label.configure(text=f"{pct}% ({snap.raw_value:.0f} µm)")
+        else:
+            self.travel_val_label.configure(text=f"{pct}%")
         self.travel_bar.set(max(0.0, min(1.0, snap.normalized_travel)))
 
-        gate_suffix = f"  ·  Gate CC#{self.cfg.dsp.gate_cc}: {snap.gate_value}" if self.cfg.dsp.gate_enabled else ""
+        gate_suffix = f"  ·  Gate CC#{binding.dsp.gate_cc}: {snap.gate_value}" if binding.dsp.gate_enabled else ""
         self.cc_title_label.configure(
-            text=f"MIDI CC #{self.cfg.midi.cc_number} (Ch {self.cfg.midi.channel}){gate_suffix}"
+            text=f"MIDI CC #{binding.midi.cc_number} (Ch {binding.midi.channel}){gate_suffix}"
         )
         self.cc_val_label.configure(text=str(snap.cc_value))
         self.cc_bar.set(max(0.0, min(1.0, snap.cc_value / 127.0)))
@@ -674,7 +703,7 @@ class He2MidiApp(ctk.CTk):
         self.after(33, self._poll_snapshot)
 
     def _on_unmap(self, event: tk.Event) -> None:
-        if event.widget is not self or self._closing or self._in_tray:
+        if event.widget is not self or self._closing or self._in_tray or not self._tray.is_supported:
             return
         try:
             if self.state() == "iconic":
@@ -733,27 +762,29 @@ class He2MidiApp(ctk.CTk):
     def _on_channel_change(self, value: str) -> None:
         if self._syncing_ui:
             return
-        self.cfg.midi.channel = max(1, min(16, int(value)))
+        binding = self.cfg.active_binding
+        binding.midi.channel = max(1, min(16, int(value)))
         self.cfg.save()
-        self._set_status(f"MIDI Channel set to {self.cfg.midi.channel}")
+        self._set_status(f"MIDI Channel set to {binding.midi.channel}")
 
     def _on_cc_commit(self) -> None:
         if self._syncing_ui:
             return
+        binding = self.cfg.active_binding
         try:
             cc = max(0, min(127, int(self.cc_var.get().strip())))
-            self.cfg.midi.cc_number = cc
+            binding.midi.cc_number = cc
             self.cc_var.set(str(cc))
             self.preset_var.set("Custom")
             self.cfg.save()
             self._set_status(f"MIDI CC set to #{cc}")
         except ValueError:
-            self.cc_var.set(str(self.cfg.midi.cc_number))
+            self.cc_var.set(str(binding.midi.cc_number))
 
     def _on_mode_change(self, label: str) -> None:
         if self._syncing_ui:
             return
-        self.cfg.dsp.mode = _LABEL_TO_MODE.get(label, "continuous")
+        self.cfg.active_binding.dsp.mode = _LABEL_TO_MODE.get(label, "continuous")
         self.engine.dsp.reset()
         self.preset_var.set("Custom")
         self.cfg.save()
@@ -762,7 +793,7 @@ class He2MidiApp(ctk.CTk):
     def _on_curve_change(self, label: str) -> None:
         if self._syncing_ui:
             return
-        self.cfg.dsp.curve = _LABEL_TO_CURVE.get(label, "linear")
+        self.cfg.active_binding.dsp.curve = _LABEL_TO_CURVE.get(label, "linear")
         self.preset_var.set("Custom")
         self.cfg.save()
         self._set_status(f"Curve: {label}")
@@ -771,7 +802,7 @@ class He2MidiApp(ctk.CTk):
         if self._syncing_ui:
             return
         ms = round(float(value))
-        self.cfg.dsp.smoothing_ms = float(ms)
+        self.cfg.active_binding.dsp.smoothing_ms = float(ms)
         self.smooth_val_label.configure(text=f"{ms} ms")
         self.preset_var.set("Custom")
         self.cfg.save()
@@ -781,8 +812,9 @@ class He2MidiApp(ctk.CTk):
             return
         pct = round(float(value))
         frac = pct / 100.0
-        self.cfg.dsp.deadzone_start = frac
-        self.cfg.dsp.deadzone_end = frac
+        binding = self.cfg.active_binding
+        binding.dsp.deadzone_start = frac
+        binding.dsp.deadzone_end = frac
         self.dz_val_label.configure(text=f"{pct}%")
         self.preset_var.set("Custom")
         self.cfg.save()
@@ -790,33 +822,36 @@ class He2MidiApp(ctk.CTk):
     def _on_invert_toggle(self) -> None:
         if self._syncing_ui:
             return
-        self.cfg.dsp.invert = bool(self.invert_var.get())
+        binding = self.cfg.active_binding
+        binding.dsp.invert = bool(self.invert_var.get())
         self.preset_var.set("Custom")
         self.cfg.save()
-        self._set_status(f"Invert: {'ON' if self.cfg.dsp.invert else 'OFF'}")
+        self._set_status(f"Invert: {'ON' if binding.dsp.invert else 'OFF'}")
 
     def _on_gate_toggle(self) -> None:
         if self._syncing_ui:
             return
+        binding = self.cfg.active_binding
         enabled = bool(self.gate_var.get())
-        self.cfg.dsp.gate_enabled = enabled
+        binding.dsp.gate_enabled = enabled
         self.gate_cc_entry.configure(state="normal" if enabled else "disabled")
         self.preset_var.set("Custom")
         self.cfg.save()
-        self._set_status(f"Auto-Gate CC#{self.cfg.dsp.gate_cc}: {'ON' if enabled else 'OFF'}")
+        self._set_status(f"Auto-Gate CC#{binding.dsp.gate_cc}: {'ON' if enabled else 'OFF'}")
 
     def _on_gate_cc_commit(self) -> None:
         if self._syncing_ui:
             return
+        binding = self.cfg.active_binding
         try:
             cc = max(0, min(127, int(self.gate_cc_var.get().strip())))
-            self.cfg.dsp.gate_cc = cc
+            binding.dsp.gate_cc = cc
             self.gate_cc_var.set(str(cc))
             self.preset_var.set("Custom")
             self.cfg.save()
             self._set_status(f"Gate CC set to #{cc}")
         except ValueError:
-            self.gate_cc_var.set(str(self.cfg.dsp.gate_cc))
+            self.gate_cc_var.set(str(binding.dsp.gate_cc))
 
     def _on_calibrate(self) -> None:
         if self._busy:
@@ -845,12 +880,16 @@ class He2MidiApp(ctk.CTk):
         if self._busy:
             return
         if not self.engine.midi.is_open:
-            self._set_status("No MIDI port connected. Open loopMIDI and click Refresh.")
+            if self.engine.midi.supports_virtual_port:
+                self._set_status("No MIDI port connected. Select a port or click Refresh.")
+            else:
+                self._set_status("No MIDI port connected. Open loopMIDI and click Refresh.")
             return
+        binding = self.cfg.active_binding
         self._busy = True
         self.learn_btn.configure(state="disabled", text="Sending Sweep...")
         self._set_status(
-            f"Sending MIDI Learn Sweep on Ch {self.cfg.midi.channel} CC #{self.cfg.midi.cc_number} (0 → 127 → 0)..."
+            f"Sending MIDI Learn Sweep on Ch {binding.midi.channel} CC #{binding.midi.cc_number} (0 → 127 → 0)..."
         )
 
         def _worker() -> None:
@@ -877,7 +916,7 @@ class He2MidiApp(ctk.CTk):
 
         AppConfig.delete()
         self.cfg.reset_to_defaults()
-        self.engine.dsp.cfg = self.cfg.dsp
+        self.engine.dsp.cfg = self.cfg.active_binding.dsp
         self.engine.dsp.reset()
         self.preset_var.set("Custom")
         ctk.set_appearance_mode(self.cfg.ui.theme)

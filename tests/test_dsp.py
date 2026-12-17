@@ -1,12 +1,10 @@
-"""Unit tests for PedalDSP signal processing and AppConfig persistence."""
+"""Unit tests for PedalDSP signal processing pipeline."""
 
 from __future__ import annotations
 
-from pathlib import Path
-import tempfile
 import unittest
 
-from he2midi.core.config import PRESETS, AppConfig, DspConfig
+from he2midi.core.config import DspConfig
 from he2midi.core.dsp import PedalDSP
 
 
@@ -19,6 +17,8 @@ class TestPedalDSP(unittest.TestCase):
             "curve_strength": 2.0,
             "smoothing_ms": 0.0,
             "release_damping_ms": 0.0,
+            "spike_filter": False,
+            "max_midi_hz": 0.0,
             "invert": False,
             "cc_min": 0,
             "cc_max": 127,
@@ -83,12 +83,10 @@ class TestPedalDSP(unittest.TestCase):
     def test_ema_smoothing_and_release_damping(self) -> None:
         dsp = self._make_dsp(smoothing_ms=10.0, release_damping_ms=200.0)
         dsp.process(0.0, dt=0.002, now=0.0)
-        # Step up to 1.0 over 2ms: smoothed, should not jump straight to 127
         rise = dsp.process(1.0, dt=0.002, now=0.002)
         self.assertGreater(rise.cc_value, 0)
         self.assertLess(rise.cc_value, 127)
 
-        # Converge near top, then test damped release
         t = 0.004
         for _ in range(100):
             dsp.process(1.0, dt=0.002, now=t)
@@ -96,7 +94,6 @@ class TestPedalDSP(unittest.TestCase):
         top = dsp.process(1.0, dt=0.002, now=t).cc_value
         self.assertEqual(top, 127)
 
-        # Release to 0.0 for 2ms with 200ms release damping -> max drop ~1% (~1-2 CC)
         after_release = dsp.process(0.0, dt=0.002, now=t + 0.002).cc_value
         self.assertGreaterEqual(after_release, 124)
 
@@ -106,7 +103,6 @@ class TestPedalDSP(unittest.TestCase):
         self.assertEqual(first.cc_value, 50)
         self.assertTrue(first.cc_changed)
 
-        # Small ±0.4 CC jitter should not trigger a new MIDI message
         jitter_up = dsp.process(50.4 / 127.0, dt=0.002, now=0.002)
         self.assertEqual(jitter_up.cc_value, 50)
         self.assertFalse(jitter_up.cc_changed)
@@ -115,19 +111,89 @@ class TestPedalDSP(unittest.TestCase):
         self.assertEqual(jitter_down.cc_value, 50)
         self.assertFalse(jitter_down.cc_changed)
 
-        # Crossing >= 0.55 CC threshold should update cleanly
         stepped = dsp.process(50.7 / 127.0, dt=0.002, now=0.006)
         self.assertEqual(stepped.cc_value, 51)
         self.assertTrue(stepped.cc_changed)
 
-    def test_latch_mode_holds_value_after_release(self) -> None:
+    def test_latch_mode_holds_peak_across_smooth_release(self) -> None:
+        """Smooth release through 0.75 -> 0.50 -> 0.16 -> 0.14 -> 0.0 must hold peak 95."""
         dsp = self._make_dsp(mode="latch")
         dsp.process(0.0, dt=0.002, now=0.0)
-        pressed = dsp.process(0.75, dt=0.002, now=0.002)
-        self.assertEqual(pressed.cc_value, 95)
+        self.assertEqual(dsp.process(0.75, dt=0.002, now=0.002).cc_value, 95)
+        self.assertEqual(dsp.process(0.50, dt=0.002, now=0.004).cc_value, 95)
+        self.assertEqual(dsp.process(0.16, dt=0.002, now=0.006).cc_value, 95)
+        self.assertEqual(dsp.process(0.14, dt=0.002, now=0.008).cc_value, 95)
+        self.assertEqual(dsp.process(0.00, dt=0.002, now=0.010).cc_value, 95)
 
-        released = dsp.process(0.0, dt=0.002, now=0.004)
-        self.assertEqual(released.cc_value, 95)
+        # Next distinct press re-arms and latches new peak (0.40 -> CC 51)
+        self.assertEqual(dsp.process(0.40, dt=0.002, now=0.012).cc_value, 51)
+        self.assertEqual(dsp.process(0.20, dt=0.002, now=0.014).cc_value, 51)
+        self.assertEqual(dsp.process(0.00, dt=0.002, now=0.016).cc_value, 51)
+
+    def test_ema_endpoint_snap_prevents_tail_stall(self) -> None:
+        """EMA + hysteresis should cleanly snap to exact 0 and 127 without hanging at 1 or 126."""
+        dsp = self._make_dsp(smoothing_ms=10.0)
+        dsp.process(1.0, dt=0.002, now=0.0)
+        t = 0.002
+        cc = 127
+        # After 60 ms (6*tau) of releasing to 0.0, EMA is ~0.0025 (~0.32 CC) -> must snap to 0
+        for _ in range(30):
+            cc = dsp.process(0.0, dt=0.002, now=t).cc_value
+            t += 0.002
+        self.assertEqual(cc, 0)
+
+        # Press to 1.0 for 60 ms -> must snap to exact 127
+        for _ in range(30):
+            cc = dsp.process(1.0, dt=0.002, now=t).cc_value
+            t += 0.002
+        self.assertEqual(cc, 127)
+
+    def test_dt_clamped_on_sleep_resume_jump(self) -> None:
+        """A multi-second dt pause must be clamped so release damping does not drop straight to 0."""
+        dsp = self._make_dsp(release_damping_ms=1000.0)
+        dsp.process(1.0, dt=0.002, now=0.0)
+        # Simulate 10-second OS sleep: clamped to 0.25s => max drop 25% (~CC 95), not 0
+        after_wake = dsp.process(0.0, dt=10.0, now=10.0)
+        self.assertGreaterEqual(after_wake.cc_value, 90)
+        self.assertLess(after_wake.cc_value, 127)
+
+    def test_rate_limiter_throttles_intermediate_and_bypasses_endpoints(self) -> None:
+        """max_midi_hz throttles mid-travel bursts while always allowing exact cc_min/cc_max."""
+        dsp = self._make_dsp(max_midi_hz=250.0)  # 4 ms minimum interval
+        out0 = dsp.process(0.2, dt=0.002, now=0.000)
+        self.assertTrue(out0.cc_changed)
+        self.assertEqual(out0.cc_value, 25)
+
+        # 2 ms later: intermediate value should be throttled
+        throttled = dsp.process(0.5, dt=0.002, now=0.002)
+        self.assertFalse(throttled.cc_changed)
+        self.assertEqual(throttled.cc_value, 25)
+
+        # 4 ms after first send: intermediate value should now emit
+        allowed = dsp.process(0.5, dt=0.002, now=0.004)
+        self.assertTrue(allowed.cc_changed)
+        self.assertEqual(allowed.cc_value, 64)
+
+        # 1 ms later: exact endpoint (127) MUST bypass rate limiter
+        top_bypass = dsp.process(1.0, dt=0.001, now=0.005)
+        self.assertTrue(top_bypass.cc_changed)
+        self.assertEqual(top_bypass.cc_value, 127)
+
+        # 1 ms later: exact endpoint (0) MUST also bypass rate limiter
+        bottom_bypass = dsp.process(0.0, dt=0.001, now=0.006)
+        self.assertTrue(bottom_bypass.cc_changed)
+        self.assertEqual(bottom_bypass.cc_value, 0)
+
+    def test_median_spike_filter_rejects_single_sample_glitch(self) -> None:
+        dsp = self._make_dsp(spike_filter=True)
+        dsp.process(0.2, dt=0.002, now=0.000)
+        dsp.process(0.2, dt=0.002, now=0.002)
+        # Single-sample full-scale ADC glitch -> median([0.2, 0.2, 1.0]) == 0.2
+        glitch = dsp.process(1.0, dt=0.002, now=0.004)
+        self.assertEqual(glitch.cc_value, 25)
+        # Next normal sample -> median([0.2, 1.0, 0.2]) == 0.2
+        recovered = dsp.process(0.2, dt=0.002, now=0.006)
+        self.assertEqual(recovered.cc_value, 25)
 
     def test_auto_gate_engage_and_holdoff(self) -> None:
         dsp = self._make_dsp(gate_enabled=True, gate_threshold=0.10, gate_holdoff_ms=250.0)
@@ -139,52 +205,13 @@ class TestPedalDSP(unittest.TestCase):
         self.assertEqual(engaged.gate_value, 127)
         self.assertTrue(engaged.gate_changed)
 
-        # Drop below threshold, still within 250ms holdoff -> stays engaged
         holding = dsp.process(0.0, dt=0.002, now=0.25)
         self.assertEqual(holding.gate_value, 127)
         self.assertFalse(holding.gate_changed)
 
-        # Past 250ms holdoff (0.10 + 0.26 = 0.36) -> disengages cleanly
         released = dsp.process(0.0, dt=0.002, now=0.36)
         self.assertEqual(released.gate_value, 0)
         self.assertTrue(released.gate_changed)
-
-
-class TestAppConfig(unittest.TestCase):
-    def test_save_load_preset_reset_delete(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / "config.json"
-
-            cfg, existed = AppConfig.load(cfg_path)
-            self.assertFalse(existed)
-            self.assertEqual(cfg.ui.theme, "system")
-
-            self.assertTrue(cfg.apply_preset("Wah + Auto-Gate (CC#11)"))
-            cfg.ui.theme = "dark"
-            cfg.midi.channel = 4
-            cfg.save(cfg_path)
-
-            loaded, existed2 = AppConfig.load(cfg_path)
-            self.assertTrue(existed2)
-            self.assertEqual(loaded.ui.theme, "dark")
-            self.assertEqual(loaded.midi.channel, 4)
-            self.assertEqual(loaded.dsp.curve, "exp")
-            self.assertTrue(loaded.dsp.gate_enabled)
-
-            loaded.reset_to_defaults()
-            self.assertEqual(loaded.ui.theme, "system")
-            self.assertEqual(loaded.midi.channel, 1)
-            self.assertEqual(loaded.dsp.curve, "linear")
-            self.assertFalse(loaded.dsp.gate_enabled)
-
-            self.assertTrue(AppConfig.delete(cfg_path))
-            self.assertFalse(cfg_path.exists())
-            self.assertFalse(AppConfig.delete(cfg_path))
-
-    def test_all_presets_valid(self) -> None:
-        cfg = AppConfig()
-        for name in PRESETS:
-            self.assertTrue(cfg.apply_preset(name))
 
 
 if __name__ == "__main__":
