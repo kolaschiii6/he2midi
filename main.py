@@ -21,14 +21,16 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Delete saved config.json and start fresh with default settings.",
     )
-    args = parser.parse_args(argv)
+    args, remainder = parser.parse_known_args(argv)
 
     if args.cli:
         from he2midi.cli import run_cli
 
-        cli_argv = ["--reset-config"] if args.reset_config else []
-        run_cli(cli_argv)
-        return
+        cli_argv = (["--reset-config"] if args.reset_config else []) + remainder
+        raise SystemExit(run_cli(cli_argv))
+
+    if remainder:
+        parser.error(f"unrecognized arguments: {' '.join(remainder)}")
 
     try:
         from he2midi.gui import run_gui
@@ -37,8 +39,7 @@ def main(argv: list[str] | None = None) -> None:
         from he2midi.cli import run_cli
 
         cli_argv = ["--reset-config"] if args.reset_config else []
-        run_cli(cli_argv)
-        return
+        raise SystemExit(run_cli(cli_argv))
 
     run_gui(reset_config=args.reset_config)
 

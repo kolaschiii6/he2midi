@@ -1,18 +1,32 @@
-"""Super-light interactive CLI for he2midi (cross-platform terminal HUD)."""
+"""Super-light interactive CLI and diagnostics toolkit for he2midi (cross-platform terminal HUD)."""
 
 from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
 import ctypes
+import json
+from pathlib import Path
 import shutil
 import sys
 import time
-from typing import Iterator
+from typing import Iterator, TextIO
 
 from . import __version__
 from .core.config import AppConfig, get_config_path, legacy_channel_index_from_source
-from .core.engine import EngineSnapshot, MidiEngine
+from .core.diagnostics import (
+    capture_hid_jsonl,
+    collect_devices_report,
+    collect_diagnostics_report,
+    format_tier_badge,
+    format_travel_readout,
+    parse_usb_hex_id,
+)
+from .core.engine import SMART_BIND_AUTO_LOCK_DELTA, EngineSnapshot, MidiEngine
+from .core.inputs.hid_transport import HidTransport
+from .core.inputs.keycodes import format_key_label
+from .core.inputs.manager import DeviceManager, create_default_device_manager
+from .core.midi import MidiOutputBackend, create_midi_backend
 
 CURVES = ["linear", "exp", "log", "s_curve"]
 SMOOTH_PRESETS = [
@@ -128,10 +142,19 @@ def _setup_midi(engine: MidiEngine) -> bool:
     return False
 
 
+def _run_bind_wizard(engine: MidiEngine) -> bool:
+    print("\n[BIND] Press any Hall Effect key or analog axis firmly to bind (locks automatically)...")
+    ok, msg = engine.bind_key(duration_sec=10.0, auto_lock_delta=SMART_BIND_AUTO_LOCK_DELTA)
+    print(f"[BIND] {msg}")
+    if ok:
+        engine.config.save()
+    return ok
+
+
 def _run_calibration_wizard(engine: MidiEngine) -> bool:
     print("\n[CALIBRATION] Press your Hall Effect switch ALL THE WAY DOWN and release")
     print("              within the next 4 seconds...")
-    ok, msg = engine.detect_and_calibrate(duration_sec=4.0)
+    ok, msg = engine.calibrate_range(duration_sec=4.0)
     print(f"[CALIBRATION] {msg}")
     if ok:
         engine.config.save()
@@ -147,15 +170,21 @@ def _format_raw_readout(raw_value: float, raw_unit: str) -> str:
 def _format_meter_line(snap: EngineSnapshot, cfg: AppConfig, max_width: int) -> str:
     """Build the live travel/CC meter line sized strictly to fit within max_width."""
     binding = cfg.active_binding
-    pct = int(round(snap.normalized_travel * 100))
     gate_str = f" | Gate:{snap.gate_value:3d}" if binding.dsp.gate_enabled else ""
     inv_str = " INV" if binding.dsp.invert else ""
-    raw_str = _format_raw_readout(snap.raw_value, snap.raw_unit or binding.source.raw_unit)
-    key_tag = binding.source.key_label or f"key{legacy_channel_index_from_source(binding.source)}"
+    unit = snap.raw_unit or binding.source.raw_unit
+    travel_str = format_travel_readout(snap.normalized_travel, snap.raw_value, unit, ascii_only=True)
+    key_tag = (
+        snap.key_label
+        or binding.source.key_label
+        or format_key_label(binding.source.key_id)
+        or f"key{legacy_channel_index_from_source(binding.source)}"
+    )
+    dev_tag = snap.device_name or snap.input_backend or "none"
 
     prefix = (
-        f"[{snap.input_backend or 'none'}:{key_tag}] "
-        f"Travel:{pct:3d}%{raw_str} | "
+        f"[{dev_tag} | {key_tag}] "
+        f"Travel:{travel_str} | "
         f"CC#{binding.midi.cc_number:02d}(Ch{binding.midi.channel}): {snap.cc_value:3d} "
     )
     suffix = f" ({binding.dsp.curve}{inv_str}{gate_str})"
@@ -170,7 +199,7 @@ def _format_meter_line(snap: EngineSnapshot, cfg: AppConfig, max_width: int) -> 
     else:
         # Compact layout for narrow terminal windows
         compact = (
-            f"Trv:{pct:3d}% | CC#{binding.midi.cc_number:02d}(Ch{binding.midi.channel}):"
+            f"Trv:{travel_str} | CC#{binding.midi.cc_number:02d}(Ch{binding.midi.channel}):"
             f"{snap.cc_value:3d} ({binding.dsp.curve}{inv_str}{gate_str})"
         )
         line = compact
@@ -216,21 +245,278 @@ def _prompt_on_status_line(prompt: str) -> str:
     return val
 
 
+# ------------------------------------------------------------------ Subcommands
+def run_devices_command(
+    *,
+    as_json: bool = False,
+    device_manager: DeviceManager | None = None,
+    stream: TextIO | None = None,
+) -> int:
+    out = stream if stream is not None else sys.stdout
+    cfg, _ = AppConfig.load()
+    manager = device_manager if device_manager is not None else create_default_device_manager(cfg.backends)
+    entries = collect_devices_report(manager)
+
+    if as_json:
+        out.write(json.dumps(entries, indent=2) + "\n")
+        return 0
+
+    out.write(f"he2midi v{__version__} - Discovered Input Devices ({len(entries)})\n")
+    if not entries:
+        out.write("  No supported Hall Effect keyboard, keypad, or Gamepad devices found.\n")
+        return 0
+
+    for idx, dev in enumerate(entries, start=1):
+        vid_pid = f"{dev['vendor_id_hex']}:{dev['product_id_hex']}" if dev["vendor_id"] else "OS-API"
+        badge = format_tier_badge(
+            dev["backend"],
+            dev["protocol_id"],
+            tier=dev["tier"],
+            transport_mode=dev["transport_mode"],
+            ascii_only=True,
+        )
+        out.write(f"  [{idx}] {dev['product_name']}  ({vid_pid})\n")
+        out.write(f"      Badge: {badge}  |  Status: {dev['status']}  |  ID: {dev['device_id']}\n")
+        if dev["status_message"]:
+            out.write(f"      Note:  {dev['status_message']}\n")
+        if dev["help_url"]:
+            out.write(f"      Help:  {dev['help_url']}\n")
+    return 0
+
+
+def run_diagnose_command(
+    *,
+    as_json: bool = False,
+    device_manager: DeviceManager | None = None,
+    midi: MidiOutputBackend | None = None,
+    hid_transport: HidTransport | None = None,
+    stream: TextIO | None = None,
+) -> int:
+    out = stream if stream is not None else sys.stdout
+    cfg, _ = AppConfig.load()
+    manager = device_manager if device_manager is not None else create_default_device_manager(cfg.backends)
+    midi_backend = midi if midi is not None else create_midi_backend()
+    report = collect_diagnostics_report(manager, midi_backend, hid_transport=hid_transport)
+
+    if as_json:
+        out.write(json.dumps(report, indent=2) + "\n")
+        return 0
+
+    out.write(f"he2midi v{report['version']} Diagnostics ({report['platform']})\n")
+    out.write("=" * 64 + "\n")
+    out.write(f"OS / Python : {report['os_release']} | Python {report['python_version']}\n")
+    out.write(
+        f"Config      : {report['config']['path']} "
+        f"({'exists' if report['config']['exists'] else 'default'}, v{report['config']['version']})\n"
+    )
+    if report["config"]["bound_key"]:
+        out.write(
+            f"Active Bind : {report['config']['bound_device'] or 'Auto'} | {report['config']['bound_key']}\n"
+        )
+    out.write(f"HID Protocols: {', '.join(report['registered_hid_protocols'])}\n")
+
+    hid_info = report["hid"]
+    hid_status = "OK" if hid_info["ok"] else f"ERROR ({hid_info['error']})"
+    out.write(
+        f"HIDAPI      : {hid_status} "
+        f"({hid_info['total_interfaces']} total, {len(hid_info['vendor_interfaces'])} vendor 0xFF00+ interfaces)\n"
+    )
+
+    midi_info = report["midi"]
+    out.write(
+        f"MIDI Output : {len(midi_info['ports'])} port(s) "
+        f"(virtual port {'supported' if midi_info['supports_virtual_port'] else 'needs loopMIDI'})\n"
+    )
+    for port in midi_info["ports"]:
+        out.write(f"  - [{port['port_id']}] {port['name']}\n")
+
+    out.write(f"\nInput Devices ({len(report['devices'])}):\n")
+    if not report["devices"]:
+        out.write("  (none detected)\n")
+    for dev in report["devices"]:
+        vid_pid = f"{dev['vendor_id_hex']}:{dev['product_id_hex']}" if dev["vendor_id"] else "OS-API"
+        out.write(
+            f"  - {dev['product_name']} [{dev['protocol_label']}, Tier {dev['tier']}, "
+            f"{dev['transport_mode']}, {vid_pid}] -> {dev['status']}\n"
+        )
+        if dev["status_message"]:
+            out.write(f"      {dev['status_message']}\n")
+
+    if hid_info["vendor_interfaces"]:
+        out.write(f"\nVendor-Defined HID Interfaces ({len(hid_info['vendor_interfaces'])}):\n")
+        for iface in hid_info["vendor_interfaces"]:
+            out.write(
+                f"  - VID={iface['vendor_id']} PID={iface['product_id']} "
+                f"UP={iface['usage_page']} Usage={iface['usage']} IF={iface['interface_number']} "
+                f"{iface['manufacturer']} {iface['product']}\n"
+            )
+
+    if report["warnings"]:
+        out.write("\nWarnings:\n")
+        for warn in report["warnings"]:
+            out.write(f"  [!] {warn}\n")
+    else:
+        out.write("\nAll checks passed.\n")
+
+    return 0
+
+
+def run_capture_command(
+    *,
+    vid: int,
+    out_path: Path,
+    pid: int = 0,
+    usage_page: int | None = None,
+    interface_number: int | None = None,
+    duration_sec: float = 5.0,
+    max_packets: int = 5000,
+    transport: HidTransport | None = None,
+    stream: TextIO | None = None,
+) -> int:
+    out = stream if stream is not None else sys.stdout
+    out.write(
+        f"[CAPTURE] Recording read-only HID packets for VID=0x{vid:04x}"
+        + (f" PID=0x{pid:04x}" if pid else "")
+        + f" for {duration_sec:.1f}s -> {out_path}\n"
+    )
+    out.write("[CAPTURE] Press and release keys on your device now (serial numbers & OS paths are redacted)...\n")
+    out.flush()
+
+    try:
+        result = capture_hid_jsonl(
+            vendor_id=vid,
+            product_id=pid,
+            usage_page=usage_page,
+            interface_number=interface_number,
+            duration_sec=duration_sec,
+            max_packets=max_packets,
+            out_path=out_path,
+            transport=transport,
+        )
+    except Exception as exc:
+        out.write(f"[CAPTURE] Error: {exc}\n")
+        return 1
+
+    dev = result.device_record
+    out.write(
+        f"[CAPTURE] Done: {result.packet_count} packet(s) captured in {result.duration_sec:.2f}s "
+        f"from {dev['product'] or 'HID device'} "
+        f"(VID=0x{dev['vendor_id']:04x} PID=0x{dev['product_id']:04x} "
+        f"UP=0x{dev['usage_page']:04x} IF={dev['interface_number']})\n"
+    )
+    out.write(f"[CAPTURE] Saved sanitized JSONL fixture to: {result.out_path}\n")
+    return 0
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="he2midi",
-        description="Convert Hall Effect switch travel to 0-127 MIDI CC.",
+        prog="he2midi-cli",
+        description="Convert Hall Effect switch travel to 0-127 MIDI CC, or inspect/capture HID devices.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"he2midi {__version__}",
     )
     parser.add_argument(
         "--reset-config",
         action="store_true",
         help="Delete saved config.json and start fresh with default settings.",
     )
+
+    subparsers = parser.add_subparsers(dest="command")
+
+    p_devices = subparsers.add_parser(
+        "devices",
+        help="List all discovered Hall Effect keyboards, keypads, and Gamepad inputs.",
+    )
+    p_devices.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Output device list as machine-readable JSON.",
+    )
+
+    p_diagnose = subparsers.add_parser(
+        "diagnose",
+        help="Run full hardware, HID, MIDI, and config diagnostics.",
+    )
+    p_diagnose.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Output diagnostic report as machine-readable JSON.",
+    )
+
+    p_capture = subparsers.add_parser(
+        "capture",
+        help="Record privacy-sanitized raw HID packets into a JSONL fixture for troubleshooting.",
+    )
+    p_capture.add_argument(
+        "--vid",
+        required=True,
+        type=parse_usb_hex_id,
+        help="USB Vendor ID in hex (e.g. 0x31e3 or 31e3).",
+    )
+    p_capture.add_argument(
+        "--pid",
+        default=0,
+        type=parse_usb_hex_id,
+        help="Optional USB Product ID in hex (e.g. 0x1312).",
+    )
+    p_capture.add_argument(
+        "--usage-page",
+        default=None,
+        type=parse_usb_hex_id,
+        help="Optional HID Usage Page in hex (e.g. 0xff53).",
+    )
+    p_capture.add_argument(
+        "--interface",
+        default=None,
+        type=int,
+        dest="interface_number",
+        help="Optional USB HID interface number.",
+    )
+    p_capture.add_argument(
+        "--duration",
+        default=5.0,
+        type=float,
+        help="Capture duration in seconds (default: 5.0).",
+    )
+    p_capture.add_argument(
+        "--max-packets",
+        default=5000,
+        type=int,
+        help="Maximum packets to record (default: 5000).",
+    )
+    p_capture.add_argument(
+        "--out",
+        default="capture.jsonl",
+        type=Path,
+        help="Output JSONL file path (default: capture.jsonl).",
+    )
+
     return parser.parse_args(argv)
 
 
-def run_cli(argv: list[str] | None = None) -> None:
+def run_cli(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+
+    if args.command == "devices":
+        return run_devices_command(as_json=args.as_json)
+    if args.command == "diagnose":
+        return run_diagnose_command(as_json=args.as_json)
+    if args.command == "capture":
+        return run_capture_command(
+            vid=args.vid,
+            pid=args.pid,
+            usage_page=args.usage_page,
+            interface_number=args.interface_number,
+            duration_sec=args.duration,
+            max_packets=args.max_packets,
+            out_path=args.out,
+        )
+
     _enable_ansi_vt()
     _print_banner()
 
@@ -247,17 +533,22 @@ def run_cli(argv: list[str] | None = None) -> None:
     _setup_midi(engine)
 
     binding = cfg.active_binding
-    if not existed or binding.source.raw_max <= binding.source.raw_min:
-        _run_calibration_wizard(engine)
-    else:
-        if not engine.connect_input():
-            print(f"[INPUT] Warning: {engine.snapshot.status_message}")
-            _run_calibration_wizard(engine)
+    connected = engine.connect_input()
+    banner = engine.get_diagnostic_banner()
+    if banner is not None:
+        print(f"[INPUT] {banner.title}: {banner.message}")
+        if banner.action_url:
+            print(f"        More info: {banner.action_url}")
+
+    if not existed or not binding.source.key_id:
+        _run_bind_wizard(engine)
+    elif not connected:
+        print(f"[INPUT] Warning: {engine.snapshot.status_message}")
 
     engine.start()
 
-    print("\nControls: [L] Learn Sweep | [C] Recalibrate | [R] Curve  | [I] Invert | [S] Smoothing")
-    print("          [G] Gate CC     | [N] Ch/CC       | [X] Reset  | [Q] Save & Quit\n")
+    print("\nControls: [B] Bind Key    | [C] Calibrate Range | [L] Learn Sweep | [R] Curve | [I] Invert")
+    print("          [S] Smoothing   | [G] Gate CC         | [N] Ch/CC       | [X] Reset | [Q] Save & Quit\n")
 
     smooth_idx = 1
     status_msg = ""
@@ -292,6 +583,13 @@ def run_cli(argv: list[str] | None = None) -> None:
                 if ch:
                     if ch == "q":
                         break
+                    elif ch == "b":
+                        set_status("[BIND] Press any Hall Effect key firmly (locks automatically)...", ttl=0)
+                        _render_hud(meter, status_msg, max_width, hud_initialized)
+                        ok, msg = engine.bind_key(duration_sec=10.0, auto_lock_delta=SMART_BIND_AUTO_LOCK_DELTA)
+                        if ok:
+                            cfg.save()
+                        set_status(f"[BIND] {msg}", ttl=6.0)
                     elif ch == "l":
                         set_status("[MIDI] Sending Learn Sweep (0 -> 127 -> 0)...", ttl=0)
                         _render_hud(meter, status_msg, max_width, hud_initialized)
@@ -300,7 +598,7 @@ def run_cli(argv: list[str] | None = None) -> None:
                     elif ch == "c":
                         set_status("[CALIBRATION] Press switch ALL THE WAY DOWN & release (4s)...", ttl=0)
                         _render_hud(meter, status_msg, max_width, hud_initialized)
-                        ok, msg = engine.detect_and_calibrate(duration_sec=4.0)
+                        ok, msg = engine.calibrate_range(duration_sec=4.0)
                         if ok:
                             cfg.save()
                         set_status(f"[CALIBRATION] {msg}", ttl=6.0)
@@ -340,7 +638,7 @@ def run_cli(argv: list[str] | None = None) -> None:
                             set_status("[!] Invalid number, keeping previous values.")
                     elif ch == "x":
                         set_status(
-                            "[CONFIG] Reset all settings to defaults & recalibrate? Press [Y] to confirm...",
+                            "[CONFIG] Reset all settings to defaults & re-bind? Press [Y] to confirm...",
                             ttl=0,
                         )
                         _render_hud(meter, status_msg, max_width, hud_initialized)
@@ -352,14 +650,14 @@ def run_cli(argv: list[str] | None = None) -> None:
                             engine.dsp.reset()
                             engine.connect_midi()
                             smooth_idx = 1
-                            set_status("[CONFIG] Reset! Press switch ALL THE WAY DOWN & release (4s)...", ttl=0)
+                            set_status("[CONFIG] Reset! Press any Hall Effect key firmly to bind...", ttl=0)
                             _render_hud(
                                 _format_meter_line(engine.snapshot, cfg, max_width),
                                 status_msg,
                                 max_width,
                                 hud_initialized,
                             )
-                            ok, msg = engine.detect_and_calibrate(duration_sec=4.0)
+                            ok, msg = engine.bind_key(duration_sec=10.0, auto_lock_delta=SMART_BIND_AUTO_LOCK_DELTA)
                             if ok:
                                 cfg.save()
                             set_status(f"[CONFIG] Reset complete. {msg}", ttl=6.0)
@@ -375,3 +673,4 @@ def run_cli(argv: list[str] | None = None) -> None:
         cfg.save()
         engine.stop()
         print("Saved config and exited cleanly.")
+    return 0

@@ -13,8 +13,15 @@ import webbrowser
 import customtkinter as ctk
 
 from .. import __version__
-from ..core.config import PRESETS, AppConfig, legacy_channel_index_from_source
-from ..core.engine import MidiEngine
+from ..core.config import PRESETS, AppConfig
+from ..core.diagnostics import (
+    DiagnosticBanner,
+    format_device_key_summary,
+    format_tier_badge,
+    format_travel_readout,
+)
+from ..core.engine import SMART_BIND_AUTO_LOCK_DELTA, MidiEngine
+from ..core.inputs.base import DeviceStatus
 from .tray import create_tray_icon
 
 _CURVE_LABELS = {
@@ -48,6 +55,24 @@ _MENU_TEXT = ("#18181B", "#F3F4F6")
 _SEG_TRACK = ("#E5E7EB", "#242730")
 _SEG_HOVER = ("#D5D9E0", "#2F3440")
 _SEG_TEXT_UNSEL = ("#374151", "#D1D5DB")
+
+_BADGE_BG = ("#ECEFF4", "#242834")
+_BADGE_TEXT = ("#374151", "#CBD5E1")
+_BADGE_WARN_BG = ("#FEF3C7", "#332610")
+_BADGE_WARN_TEXT = ("#92400E", "#FCD34D")
+_BADGE_ERR_BG = ("#FEE2E2", "#351A1C")
+_BADGE_ERR_TEXT = ("#991B1B", "#FCA5A5")
+
+_BANNER_COLORS: dict[str, tuple[tuple[str, str], tuple[str, str]]] = {
+    "info": (("#EFF6FF", "#162436"), ("#1E40AF", "#93C5FD")),
+    "warning": (("#FEF3C7", "#2B2210"), ("#92400E", "#FCD34D")),
+    "error": (("#FEE2E2", "#2F1618"), ("#991B1B", "#FCA5A5")),
+}
+
+_BIND_KEY_TIP = (
+    "Tip: Reading analog HID does not block OS typing — consider Right Ctrl, "
+    "Menu, F13–F24, or unbinding the key in your keyboard software."
+)
 
 
 def _find_icon_path() -> Path | None:
@@ -136,6 +161,161 @@ class _SegmentedControl(ctk.CTkFrame):
         return self._current
 
 
+class _BindKeyDialog(ctk.CTkToplevel):
+    """Modal Smart Bind dialog that swallows all Tk keystrokes and locks on delta >= 0.35."""
+
+    def __init__(
+        self,
+        parent: "He2MidiApp",
+        engine: MidiEngine,
+        on_finished,
+    ) -> None:
+        super().__init__(parent)
+        self._parent = parent
+        self._engine = engine
+        self._on_finished = on_finished
+        self._closed = False
+        self._after_id: str | None = None
+
+        self.title("Bind Analog Key")
+        self.geometry("430x220")
+        self.resizable(False, False)
+        self.configure(fg_color=_BG_APP)
+        self.transient(parent)
+
+        self.grid_columnconfigure(0, weight=1)
+        card = ctk.CTkFrame(
+            self,
+            fg_color=_BG_CARD,
+            border_width=1,
+            border_color=_BORDER_CARD,
+            corner_radius=6,
+        )
+        card.grid(row=0, column=0, sticky="nsew", padx=16, pady=16)
+        card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            card,
+            text="Press any Hall Effect key or analog axis",
+            font=ctk.CTkFont(size=14, weight="bold"),
+        ).grid(row=0, column=0, sticky="w", padx=14, pady=(14, 4))
+
+        self._preview_label = ctk.CTkLabel(
+            card,
+            text="Listening... press firmly (locks automatically at 35% travel).",
+            font=ctk.CTkFont(size=12),
+            text_color=_TEXT_MUTED,
+            anchor="w",
+        )
+        self._preview_label.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 8))
+
+        self._progress = ctk.CTkProgressBar(card, height=8, corner_radius=3, progress_color=_ACCENT)
+        self._progress.set(0.0)
+        self._progress.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
+
+        ctk.CTkLabel(
+            card,
+            text=_BIND_KEY_TIP,
+            font=ctk.CTkFont(size=11),
+            text_color=_TEXT_MUTED,
+            wraplength=370,
+            justify="left",
+            anchor="w",
+        ).grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 10))
+
+        cancel_btn = ctk.CTkButton(
+            card,
+            text="Cancel",
+            width=88,
+            height=28,
+            corner_radius=4,
+            font=ctk.CTkFont(size=12),
+            fg_color=("gray85", "#2A2E37"),
+            hover_color=("gray78", "#353A46"),
+            text_color=("gray15", "gray92"),
+            command=self._on_cancel,
+        )
+        # Prevent Space/Enter from triggering Cancel while binding those keys
+        try:
+            cancel_btn.configure(takefocus=False)
+        except Exception:
+            pass
+        cancel_btn.grid(row=4, column=0, sticky="e", padx=14, pady=(0, 12))
+
+        # Swallow all Tk keypresses so bound keys (Space, Enter, Tab, Esc, letters) cannot leak
+        self.bind("<KeyPress>", self._swallow_key)
+        self.bind("<KeyRelease>", self._swallow_key)
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+
+        self.update_idletasks()
+        try:
+            px = parent.winfo_rootx() + max(0, (parent.winfo_width() - self.winfo_width()) // 2)
+            py = parent.winfo_rooty() + max(0, (parent.winfo_height() - self.winfo_height()) // 2)
+            self.geometry(f"+{px}+{py}")
+        except Exception:
+            pass
+
+        self.grab_set()
+        self.focus_force()
+
+        if not self._engine.begin_learn_capture(auto_lock_delta=SMART_BIND_AUTO_LOCK_DELTA):
+            self._finish(False, "No Hall Effect HID or Gamepad devices detected.")
+            return
+
+        self._after_id = self.after(30, self._poll_bind)
+
+    @staticmethod
+    def _swallow_key(_event: tk.Event) -> str:
+        return "break"
+
+    def _poll_bind(self) -> None:
+        if self._closed:
+            return
+
+        if self._engine.is_learn_locked():
+            ok, msg = self._engine.finish_learn_capture()
+            self._finish(ok, msg)
+            return
+
+        preview = self._engine.get_learn_preview()
+        if preview is not None:
+            dev_name, key_label, delta = preview
+            pct = int(round(min(1.0, delta) * 100))
+            prefix = f"{dev_name} · " if dev_name else ""
+            self._preview_label.configure(text=f"Detecting: {prefix}{key_label} ({pct}%)")
+            self._progress.set(min(1.0, delta / SMART_BIND_AUTO_LOCK_DELTA))
+        else:
+            self._progress.set(0.0)
+
+        self._after_id = self.after(30, self._poll_bind)
+
+    def _on_cancel(self) -> None:
+        if self._closed:
+            return
+        self._engine.cancel_learn_capture()
+        self._finish(False, "Key binding cancelled.")
+
+    def _finish(self, ok: bool, msg: str) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._after_id is not None:
+            try:
+                self.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        self._on_finished(ok, msg)
+
+
 class He2MidiApp(ctk.CTk):
     """Single-window desktop UI wrapping MidiEngine."""
 
@@ -156,11 +336,14 @@ class He2MidiApp(ctk.CTk):
 
         super().__init__()
         self.title(f"he2midi v{__version__}")
-        self.geometry("540x640")
-        self.minsize(500, 600)
+        self.geometry("560x690")
+        self.minsize(520, 640)
         self.configure(fg_color=_BG_APP)
         self._closing = False
         self._icon_photo: tk.PhotoImage | None = None
+        self._last_device_ui_key: tuple | None = None
+        self._active_banner: DiagnosticBanner | None = None
+        self._bind_dialog: _BindKeyDialog | None = None
 
         self._apply_window_icon()
 
@@ -173,6 +356,8 @@ class He2MidiApp(ctk.CTk):
             icon_path=_find_icon_path(),
             on_restore=lambda: self.after(0, self._restore_from_tray),
             on_quit=lambda: self.after(0, self._on_close),
+            on_device_change=self._on_system_device_change,
+            on_power_resume=self._on_system_power_resume,
         )
 
         self._build_ui()
@@ -305,31 +490,94 @@ class He2MidiApp(ctk.CTk):
             command=lambda: webbrowser.open(_LOOPMIDI_URL),
         ).grid(row=0, column=1, sticky="e", padx=(0, 8), pady=4)
 
-        # Input device & primary actions
+        # Device & status bar (shows device name + key label, protocol/tier badge, Reconnect)
+        device_bar = ctk.CTkFrame(conn_card, fg_color="transparent")
+        device_bar.grid(row=2, column=0, columnspan=3, sticky="ew", padx=14, pady=(4, 6))
+        device_bar.grid_columnconfigure(0, weight=1)
+
         self.input_info_label = ctk.CTkLabel(
-            conn_card,
+            device_bar,
             text="Input: detecting...",
-            font=ctk.CTkFont(size=12),
-            text_color=_TEXT_MUTED,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            anchor="w",
         )
-        self.input_info_label.grid(row=2, column=0, columnspan=3, sticky="w", padx=14, pady=(4, 6))
+        self.input_info_label.grid(row=0, column=0, sticky="ew", padx=(0, 8))
 
+        self.tier_badge_label = ctk.CTkLabel(
+            device_bar,
+            text="Scanning...",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            fg_color=_BADGE_BG,
+            text_color=_BADGE_TEXT,
+            corner_radius=4,
+            padx=8,
+            pady=2,
+        )
+        self.tier_badge_label.grid(row=0, column=1, sticky="e", padx=(0, 6))
+
+        self.reconnect_btn = ctk.CTkButton(
+            device_bar,
+            text="Reconnect",
+            width=74,
+            height=24,
+            corner_radius=4,
+            font=ctk.CTkFont(size=11),
+            fg_color=("gray85", "#2A2E37"),
+            hover_color=("gray78", "#353A46"),
+            text_color=("gray15", "gray92"),
+            command=self._on_reconnect_inputs,
+        )
+        self.reconnect_btn.grid(row=0, column=2, sticky="e")
+
+        # Actionable diagnostic banner (BUSY_IN_USE, NEEDS_VENDOR_SOFTWARE, POLLING_STOCK_WARNING, UNSUPPORTED_HARDWARE)
+        self.diagnostic_banner = ctk.CTkFrame(
+            conn_card,
+            fg_color=_BANNER_COLORS["warning"][0],
+            corner_radius=4,
+        )
+        self.diagnostic_banner.grid_columnconfigure(0, weight=1)
+        self.diagnostic_banner_label = ctk.CTkLabel(
+            self.diagnostic_banner,
+            text="",
+            font=ctk.CTkFont(size=11),
+            text_color=_BANNER_COLORS["warning"][1],
+            wraplength=390,
+            justify="left",
+            anchor="w",
+        )
+        self.diagnostic_banner_label.grid(row=0, column=0, sticky="ew", padx=(10, 8), pady=6)
+        self.diagnostic_banner_btn = ctk.CTkButton(
+            self.diagnostic_banner,
+            text="Reconnect",
+            width=96,
+            height=24,
+            corner_radius=3,
+            fg_color=_ACCENT,
+            hover_color=_ACCENT_HOVER,
+            text_color=_ACCENT_TEXT,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._on_diagnostic_action,
+        )
+
+        # Primary actions: Bind Key (instant smart bind) | Send MIDI Learn Sweep | Calibrate Range (optional)
         actions = ctk.CTkFrame(conn_card, fg_color="transparent")
-        actions.grid(row=3, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 10))
-        actions.grid_columnconfigure((0, 1), weight=1)
+        actions.grid(row=4, column=0, columnspan=3, sticky="ew", padx=14, pady=(2, 10))
+        actions.grid_columnconfigure(0, weight=3)
+        actions.grid_columnconfigure(1, weight=3)
+        actions.grid_columnconfigure(2, weight=2)
 
-        self.calibrate_btn = ctk.CTkButton(
+        self.bind_btn = ctk.CTkButton(
             actions,
-            text="Detect & Calibrate Switch",
+            text="Bind Key",
             height=34,
             corner_radius=4,
             font=ctk.CTkFont(size=12, weight="bold"),
             fg_color=_ACCENT,
             hover_color=_ACCENT_HOVER,
             text_color=_ACCENT_TEXT,
-            command=self._on_calibrate,
+            command=self._on_bind_key,
         )
-        self.calibrate_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.bind_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6))
 
         self.learn_btn = ctk.CTkButton(
             actions,
@@ -342,11 +590,26 @@ class He2MidiApp(ctk.CTk):
             text_color=("gray15", "gray92"),
             command=self._on_learn_sweep,
         )
-        self.learn_btn.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        self.learn_btn.grid(row=0, column=1, sticky="ew", padx=(3, 3))
+
+        self.calibrate_btn = ctk.CTkButton(
+            actions,
+            text="Calibrate Range",
+            height=34,
+            corner_radius=4,
+            font=ctk.CTkFont(size=11),
+            fg_color="transparent",
+            border_width=1,
+            border_color=_BORDER_CARD,
+            text_color=_TEXT_MUTED,
+            hover_color=("gray88", "#23262F"),
+            command=self._on_calibrate_range,
+        )
+        self.calibrate_btn.grid(row=0, column=2, sticky="ew", padx=(6, 0))
 
         # Live meters
         meter_frame = ctk.CTkFrame(conn_card, fg_color="transparent")
-        meter_frame.grid(row=4, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 12))
+        meter_frame.grid(row=5, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 12))
         meter_frame.grid_columnconfigure(0, weight=1)
 
         trv_head = ctk.CTkFrame(meter_frame, fg_color="transparent")
@@ -355,7 +618,7 @@ class He2MidiApp(ctk.CTk):
         ctk.CTkLabel(trv_head, text="Switch Travel", font=ctk.CTkFont(size=11), text_color=_TEXT_MUTED).grid(
             row=0, column=0, sticky="w"
         )
-        self.travel_val_label = ctk.CTkLabel(trv_head, text="0% (0 µm)", font=ctk.CTkFont(size=11, weight="bold"))
+        self.travel_val_label = ctk.CTkLabel(trv_head, text="0%", font=ctk.CTkFont(size=11, weight="bold"))
         self.travel_val_label.grid(row=0, column=1, sticky="e")
 
         self.travel_bar = ctk.CTkProgressBar(meter_frame, height=8, corner_radius=3, progress_color=_ACCENT)
@@ -592,17 +855,18 @@ class He2MidiApp(ctk.CTk):
     def _init_hardware(self) -> None:
         self._refresh_midi_ports()
 
+        connected = self.engine.connect_input()
         binding = self.cfg.active_binding
-        if self._config_existed and binding.source.raw_max > binding.source.raw_min:
-            if self.engine.connect_input():
-                self._update_input_label()
-                self._set_status("Connected and running.")
-            else:
-                self._update_input_label()
-                self._set_status("Device not found. Plug in switch & click Detect & Calibrate.")
+        self._update_input_bar_and_banner()
+
+        if connected and binding.source.key_id:
+            self._set_status("Connected and running.")
+        elif connected and not binding.source.key_id:
+            self._set_status("Device ready — click Bind Key and press your Hall Effect switch.")
+        elif not self._config_existed or not binding.source.key_id:
+            self._set_status("First run: connect your Hall Effect keyboard/keypad and click Bind Key.")
         else:
-            self._update_input_label()
-            self._set_status("First run: click Detect & Calibrate Switch to bind your key.")
+            self._set_status(self.engine.snapshot.status_message or "Waiting for input device...")
 
         self.engine.start()
 
@@ -639,19 +903,77 @@ class He2MidiApp(ctk.CTk):
         else:
             self._set_status("No loopMIDI port selected. Choose a port or open loopMIDI.")
 
-    def _update_input_label(self) -> None:
+    def _update_input_bar_and_banner(self) -> None:
         snap = self.engine.snapshot
         binding = self.cfg.active_binding
+
+        summary = format_device_key_summary(
+            connected=snap.input_connected,
+            device_name=snap.device_name,
+            key_label=snap.key_label,
+            source=binding.source,
+            status=snap.device_status,
+        )
+        self.input_info_label.configure(
+            text=summary,
+            text_color=_MENU_TEXT if snap.input_connected else _TEXT_MUTED,
+        )
+
         if snap.input_connected:
-            key_label = binding.source.key_label or f"key {legacy_channel_index_from_source(binding.source)}"
-            self.input_info_label.configure(
-                text=(
-                    f"Input: {snap.input_backend} · {key_label} "
-                    f"(range {binding.source.raw_min:.0f}–{binding.source.raw_max:.0f})"
-                )
+            badge_text = format_tier_badge(
+                binding.source.backend if not snap.input_tier else "",
+                snap.protocol_id or snap.input_backend,
+                tier=snap.input_tier,
+                transport_mode=snap.transport_mode,
             )
+            if snap.device_status == DeviceStatus.POLLING_STOCK_WARNING:
+                badge_bg, badge_fg = _BADGE_WARN_BG, _BADGE_WARN_TEXT
+            else:
+                badge_bg, badge_fg = _BADGE_BG, _BADGE_TEXT
+        elif snap.device_status in (DeviceStatus.BUSY_IN_USE, DeviceStatus.NEEDS_VENDOR_SOFTWARE):
+            badge_text = "Action Needed"
+            badge_bg, badge_fg = _BADGE_WARN_BG, _BADGE_WARN_TEXT
+        elif snap.device_status in (DeviceStatus.UNSUPPORTED_HARDWARE, DeviceStatus.PERMISSION_DENIED, DeviceStatus.ERROR):
+            badge_text = "Unsupported" if snap.device_status == DeviceStatus.UNSUPPORTED_HARDWARE else "Error"
+            badge_bg, badge_fg = _BADGE_ERR_BG, _BADGE_ERR_TEXT
         else:
-            self.input_info_label.configure(text="Input: not calibrated / disconnected")
+            badge_text = "Disconnected"
+            badge_bg, badge_fg = _BADGE_BG, _BADGE_TEXT
+
+        self.tier_badge_label.configure(text=badge_text, fg_color=badge_bg, text_color=badge_fg)
+
+        banner = self.engine.get_diagnostic_banner()
+        self._active_banner = banner
+        if banner is None:
+            self.diagnostic_banner.grid_forget()
+        else:
+            bg, fg = _BANNER_COLORS.get(banner.severity, _BANNER_COLORS["warning"])
+            self.diagnostic_banner.configure(fg_color=bg)
+            self.diagnostic_banner_label.configure(
+                text=f"{banner.title}: {banner.message}",
+                text_color=fg,
+            )
+            if banner.action_label:
+                self.diagnostic_banner_btn.configure(text=banner.action_label)
+                self.diagnostic_banner_btn.grid(row=0, column=1, sticky="e", padx=(0, 8), pady=5)
+            else:
+                self.diagnostic_banner_btn.grid_forget()
+            self.diagnostic_banner.grid(row=3, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 6))
+
+        self._last_device_ui_key = (
+            snap.input_connected,
+            snap.device_id,
+            snap.device_name,
+            snap.protocol_id,
+            snap.input_tier,
+            snap.transport_mode,
+            snap.device_status,
+            snap.status_message,
+            snap.key_label,
+            binding.source.use_custom_range,
+            binding.source.raw_min,
+            binding.source.raw_max,
+        )
 
     # -------------------------------------------------------------- Sync & Loop
     def _sync_ui_from_config(self) -> None:
@@ -685,12 +1007,27 @@ class He2MidiApp(ctk.CTk):
 
         snap = self.engine.snapshot
         binding = self.cfg.active_binding
-        pct = int(round(snap.normalized_travel * 100))
+        ui_key = (
+            snap.input_connected,
+            snap.device_id,
+            snap.device_name,
+            snap.protocol_id,
+            snap.input_tier,
+            snap.transport_mode,
+            snap.device_status,
+            snap.status_message,
+            snap.key_label,
+            binding.source.use_custom_range,
+            binding.source.raw_min,
+            binding.source.raw_max,
+        )
+        if ui_key != self._last_device_ui_key:
+            self._update_input_bar_and_banner()
+
         unit = snap.raw_unit or binding.source.raw_unit
-        if unit == "um":
-            self.travel_val_label.configure(text=f"{pct}% ({snap.raw_value:.0f} µm)")
-        else:
-            self.travel_val_label.configure(text=f"{pct}%")
+        self.travel_val_label.configure(
+            text=format_travel_readout(snap.normalized_travel, snap.raw_value, unit)
+        )
         self.travel_bar.set(max(0.0, min(1.0, snap.normalized_travel)))
 
         gate_suffix = f"  ·  Gate CC#{binding.dsp.gate_cc}: {snap.gate_value}" if binding.dsp.gate_enabled else ""
@@ -853,16 +1190,95 @@ class He2MidiApp(ctk.CTk):
         except ValueError:
             self.gate_cc_var.set(str(binding.dsp.gate_cc))
 
-    def _on_calibrate(self) -> None:
+    def _on_system_device_change(self) -> None:
+        """Called from Win32TrayIcon WndProc on USB/HID hotplug events."""
+        self.engine.notify_device_change()
+        if not self._closing:
+            try:
+                self.after(350, self._update_input_bar_and_banner)
+            except Exception:
+                pass
+
+    def _on_system_power_resume(self) -> None:
+        """Called from Win32TrayIcon WndProc after sleep/hibernate resume."""
+        self.engine.notify_power_resume()
+        if not self._closing:
+            try:
+                self.after(200, self._on_after_power_resume_ui)
+            except Exception:
+                pass
+
+    def _on_after_power_resume_ui(self) -> None:
+        if self._closing:
+            return
+        self._update_input_bar_and_banner()
+        self._set_status("Resumed from sleep — refreshed input devices.")
+
+    def _on_reconnect_inputs(self) -> None:
         if self._busy:
             return
         self._busy = True
-        self.calibrate_btn.configure(state="disabled", text="Press & release switch (4s)...")
-        self.learn_btn.configure(state="disabled")
-        self._set_status("Calibrating: press your Hall Effect switch all the way down and release...")
+        self.reconnect_btn.configure(state="disabled", text="Scanning...")
+        self._set_status("Scanning and reconnecting input devices...")
 
         def _worker() -> None:
-            ok, msg = self.engine.detect_and_calibrate(duration_sec=4.0)
+            ok = self.engine.reconnect_inputs(force_reset_unhealthy=True)
+            self.after(0, lambda: self._on_reconnect_done(ok))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_reconnect_done(self, ok: bool) -> None:
+        self._busy = False
+        self.reconnect_btn.configure(state="normal", text="Reconnect")
+        self._update_input_bar_and_banner()
+        if ok:
+            self._set_status(f"Connected: {self.engine.snapshot.device_name or 'input ready'}.")
+        else:
+            self._set_status(self.engine.snapshot.status_message or "No ready input devices found.")
+
+    def _on_diagnostic_action(self) -> None:
+        banner = self._active_banner
+        if banner is None:
+            return
+        if banner.action_url:
+            webbrowser.open(banner.action_url)
+        elif banner.can_reconnect:
+            self._on_reconnect_inputs()
+
+    def _set_action_buttons_enabled(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        self.bind_btn.configure(state=state)
+        self.learn_btn.configure(state=state)
+        self.calibrate_btn.configure(state=state)
+        self.reconnect_btn.configure(state=state)
+
+    def _on_bind_key(self) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self._set_action_buttons_enabled(False)
+        self._set_status("Smart Bind: press any Hall Effect key firmly to lock...")
+        self._bind_dialog = _BindKeyDialog(self, self.engine, self._on_bind_key_done)
+
+    def _on_bind_key_done(self, ok: bool, msg: str) -> None:
+        self._bind_dialog = None
+        self._busy = False
+        self._set_action_buttons_enabled(True)
+        if ok:
+            self.cfg.save()
+        self._update_input_bar_and_banner()
+        self._set_status(msg if ok else f"Bind Key: {msg}")
+
+    def _on_calibrate_range(self) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self._set_action_buttons_enabled(False)
+        self.calibrate_btn.configure(text="Press full travel (4s)...")
+        self._set_status("Calibrating full travel range: press switch all the way down & release (4s)...")
+
+        def _worker() -> None:
+            ok, msg = self.engine.calibrate_range(duration_sec=4.0)
             if ok:
                 self.cfg.save()
             self.after(0, lambda: self._on_calibrate_done(ok, msg))
@@ -871,9 +1287,9 @@ class He2MidiApp(ctk.CTk):
 
     def _on_calibrate_done(self, ok: bool, msg: str) -> None:
         self._busy = False
-        self.calibrate_btn.configure(state="normal", text="Detect & Calibrate Switch")
-        self.learn_btn.configure(state="normal")
-        self._update_input_label()
+        self.calibrate_btn.configure(text="Calibrate Range")
+        self._set_action_buttons_enabled(True)
+        self._update_input_bar_and_banner()
         self._set_status(msg if ok else f"Calibration failed: {msg}")
 
     def _on_learn_sweep(self) -> None:
@@ -887,7 +1303,8 @@ class He2MidiApp(ctk.CTk):
             return
         binding = self.cfg.active_binding
         self._busy = True
-        self.learn_btn.configure(state="disabled", text="Sending Sweep...")
+        self._set_action_buttons_enabled(False)
+        self.learn_btn.configure(text="Sending Sweep...")
         self._set_status(
             f"Sending MIDI Learn Sweep on Ch {binding.midi.channel} CC #{binding.midi.cc_number} (0 → 127 → 0)..."
         )
@@ -900,7 +1317,8 @@ class He2MidiApp(ctk.CTk):
 
     def _on_learn_done(self) -> None:
         self._busy = False
-        self.learn_btn.configure(state="normal", text="Send MIDI Learn Sweep")
+        self.learn_btn.configure(text="Send MIDI Learn Sweep")
+        self._set_action_buttons_enabled(True)
         self._set_status("MIDI Learn Sweep sent (0 → 127 → 0).")
 
     def _on_reset_defaults(self) -> None:
@@ -918,17 +1336,24 @@ class He2MidiApp(ctk.CTk):
         self.cfg.reset_to_defaults()
         self.engine.dsp.cfg = self.cfg.active_binding.dsp
         self.engine.dsp.reset()
+        self.engine.snapshot.key_label = ""
         self.preset_var.set("Custom")
         ctk.set_appearance_mode(self.cfg.ui.theme)
         self._sync_ui_from_config()
         self._refresh_midi_ports()
-        self._update_input_label()
-        self._set_status("Settings reset to defaults. Click Detect & Calibrate Switch.")
+        self.engine.reconnect_inputs()
+        self._update_input_bar_and_banner()
+        self._set_status("Settings reset to defaults. Click Bind Key to bind your switch.")
 
     def _on_close(self) -> None:
         if self._closing:
             return
         self._closing = True
+        if self._bind_dialog is not None:
+            try:
+                self._bind_dialog._on_cancel()
+            except Exception:
+                pass
         self._tray.stop()
         self.cfg.save()
         self.engine.stop()

@@ -6,7 +6,35 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 import sys
 import threading
-from typing import Callable
+from typing import Callable, Literal
+
+# Cross-platform constants for Win32 power & hotplug message classification (unit-testable on any OS)
+WM_POWERBROADCAST = 0x0218
+WM_DEVICECHANGE = 0x0219
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
+DBT_DEVNODES_CHANGED = 0x0007
+DBT_DEVICEARRIVAL = 0x8000
+DBT_DEVICEREMOVECOMPLETE = 0x8004
+
+
+def classify_win32_system_event(
+    msg: int,
+    wparam: int,
+) -> Literal["device_change", "power_resume"] | None:
+    """Classify Win32 WM_DEVICECHANGE / WM_POWERBROADCAST messages into high-level events."""
+    if msg == WM_DEVICECHANGE and wparam in (
+        DBT_DEVICEARRIVAL,
+        DBT_DEVICEREMOVECOMPLETE,
+        DBT_DEVNODES_CHANGED,
+    ):
+        return "device_change"
+    if msg == WM_POWERBROADCAST and wparam in (
+        PBT_APMRESUMEAUTOMATIC,
+        PBT_APMRESUMESUSPEND,
+    ):
+        return "power_resume"
+    return None
 
 
 class TrayController(ABC):
@@ -90,6 +118,33 @@ if sys.platform == "win32":
     _CMD_QUIT = 1002
     _WM_SHOW_ICON = WM_USER + 21
     _WM_HIDE_ICON = WM_USER + 22
+    DBT_DEVTYP_DEVICEINTERFACE = 0x00000005
+    DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    # GUID_DEVINTERFACE_HID = {4D1E55B2-F16F-11CF-88CB-001111000030}
+    _GUID_DEVINTERFACE_HID = GUID(
+        0x4D1E55B2,
+        0xF16F,
+        0x11CF,
+        (ctypes.c_ubyte * 8)(0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30),
+    )
+
+    class DEV_BROADCAST_DEVICEINTERFACE_W(ctypes.Structure):
+        _fields_ = [
+            ("dbcc_size", wintypes.DWORD),
+            ("dbcc_devicetype", wintypes.DWORD),
+            ("dbcc_reserved", wintypes.DWORD),
+            ("dbcc_classguid", GUID),
+            ("dbcc_name", wintypes.WCHAR * 1),
+        ]
 
     class WNDCLASSW(ctypes.Structure):
         _fields_ = [
@@ -160,6 +215,10 @@ if sys.platform == "win32":
         ctypes.c_int, wintypes.HWND, wintypes.LPVOID,
     ]
     user32.TrackPopupMenu.restype = wintypes.BOOL
+    user32.RegisterDeviceNotificationW.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD]
+    user32.RegisterDeviceNotificationW.restype = wintypes.HANDLE
+    user32.UnregisterDeviceNotification.argtypes = [wintypes.HANDLE]
+    user32.UnregisterDeviceNotification.restype = wintypes.BOOL
     shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
     shell32.Shell_NotifyIconW.restype = wintypes.BOOL
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
@@ -176,14 +235,19 @@ if sys.platform == "win32":
             icon_path: Path | None,
             on_restore: Callable[[], None],
             on_quit: Callable[[], None],
+            on_device_change: Callable[[], None] | None = None,
+            on_power_resume: Callable[[], None] | None = None,
         ) -> None:
             self._tooltip = tooltip[:127]
             self._icon_path = icon_path
             self._on_restore = on_restore
             self._on_quit = on_quit
+            self._on_device_change = on_device_change
+            self._on_power_resume = on_power_resume
 
             self._hwnd: int | None = None
             self._hicon: int | None = None
+            self._hdevnotify: int | None = None
             self._owns_icon = False
             self._visible = False
             self._ready = threading.Event()
@@ -241,6 +305,19 @@ if sys.platform == "win32":
                 0, 0, 0, 0,
                 None, None, hinst, None,
             )
+            if self._hwnd:
+                try:
+                    dbi = DEV_BROADCAST_DEVICEINTERFACE_W()
+                    dbi.dbcc_size = ctypes.sizeof(DEV_BROADCAST_DEVICEINTERFACE_W)
+                    dbi.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE
+                    dbi.dbcc_classguid = _GUID_DEVINTERFACE_HID
+                    self._hdevnotify = user32.RegisterDeviceNotificationW(
+                        self._hwnd,
+                        ctypes.byref(dbi),
+                        DEVICE_NOTIFY_WINDOW_HANDLE,
+                    )
+                except Exception:
+                    self._hdevnotify = None
             self._ready.set()
 
             msg = wintypes.MSG()
@@ -248,6 +325,12 @@ if sys.platform == "win32":
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
 
+            if self._hdevnotify:
+                try:
+                    user32.UnregisterDeviceNotification(self._hdevnotify)
+                except Exception:
+                    pass
+                self._hdevnotify = None
             if self._owns_icon and self._hicon:
                 user32.DestroyIcon(self._hicon)
                 self._hicon = None
@@ -302,11 +385,32 @@ if sys.platform == "win32":
                 elif cmd == _CMD_QUIT:
                     self._on_quit()
                 return 0
+            sys_event = classify_win32_system_event(msg, wparam)
+            if sys_event == "device_change":
+                if self._on_device_change is not None:
+                    try:
+                        self._on_device_change()
+                    except Exception:
+                        pass
+                return 1
+            if sys_event == "power_resume":
+                if self._on_power_resume is not None:
+                    try:
+                        self._on_power_resume()
+                    except Exception:
+                        pass
+                return 1
             if msg == WM_CLOSE:
                 if self._visible and self._hwnd:
                     nid = self._make_nid()
                     shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
                     self._visible = False
+                if self._hdevnotify:
+                    try:
+                        user32.UnregisterDeviceNotification(self._hdevnotify)
+                    except Exception:
+                        pass
+                    self._hdevnotify = None
                 user32.DestroyWindow(hwnd)
                 return 0
             if msg == WM_DESTROY:
@@ -334,6 +438,8 @@ def create_tray_icon(
     icon_path: Path | None,
     on_restore: Callable[[], None],
     on_quit: Callable[[], None],
+    on_device_change: Callable[[], None] | None = None,
+    on_power_resume: Callable[[], None] | None = None,
 ) -> TrayController:
     """Create a platform-appropriate system tray controller."""
     if sys.platform == "win32":
@@ -342,5 +448,7 @@ def create_tray_icon(
             icon_path=icon_path,
             on_restore=on_restore,
             on_quit=on_quit,
+            on_device_change=on_device_change,
+            on_power_resume=on_power_resume,
         )
     return NullTrayController()
