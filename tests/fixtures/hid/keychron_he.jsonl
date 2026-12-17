@@ -1,0 +1,32 @@
+{"type": "device", "path": "fake://keychron-q1-he-iso", "vendor_id": 13364, "product_id": 2833, "usage_page": 65376, "usage": 97, "interface_number": 1, "manufacturer": "Keychron", "product": "Keychron Q1 HE ISO", "serial": "KC-Q1ISO-01"}
+{"type": "poll_reply", "scenario": "stock_polled_v4", "t_ms": 0.0, "packets": ["a901040000000000000000000000000000000000000000000000000000000000"]}
+{"type": "poll_reply", "scenario": "stock_polled_v4", "t_ms": 10.0, "packets": ["a930000000000300000000000000000000000000000000000000000000000000"]}
+{"type": "poll_reply", "scenario": "stock_polled_v4", "t_ms": 20.0, "packets": ["a930000000007600000000000000000000000000000000000000000000000000"]}
+{"type": "poll_reply", "scenario": "stock_polled_v4", "t_ms": 30.0, "packets": ["a93000000000eb00000000000000000000000000000000000000000000000000"]}
+{"type": "poll_reply", "scenario": "stock_polled_v4", "t_ms": 40.0, "packets": ["a930000000000000000000000000000000000000000000000000000000000000"]}
+{"type": "poll_reply", "scenario": "custom_analogsense_fw", "t_ms": 0.0, "packets": ["a901040000000000000000000000000000000000000000000000000000000045"]}
+{"type": "poll_reply", "scenario": "custom_analogsense_fw", "t_ms": 10.0, "packets": ["a931000000000000000000000000000000000000000000000000000000000000", "a931000000000000000000000000000000007600000000000000000000eb0000", "a93100eb00000000000000000000000000000000000000eb0000000000000000", "a931000000000000000000000000000000000000000000000000000000000000"]}
+{"type": "poll_reply", "scenario": "custom_analogsense_fw", "t_ms": 20.0, "packets": ["a931000000000000000000000000000000000000000000000000000000000000", "a931000000000000000000000000000000000000000000000000000000000000", "a93100eb00000000000000000000000000000000000000000000000000000000", "a931000000000000000000000000000000000000000000000000000000000000"]}
+{"type": "poll_reply", "scenario": "custom_analogsense_fw", "t_ms": 30.0, "packets": ["a931000000000000000000000000000000000000000000000000000000000000", "a931000000000000000000000000000000000000000000000000000000000000", "a931000000000000000000000000000000000000000000000000000000000000", "a931000000000000000000000000000000000000000000000000000000000000"]}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 0.0, "packets": ["a901040000000000000000000000000000000000000000000000000000000045"]}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 10.0, "packets": ["a931000000000000000000000000000000000000000000000000000000000000", "a93100000000000000000000000000000000eb00000000000000000000000000", "a931000000000000000000000000000000000000000000000000000000000000", "a931000000000000000000000000000000000000000000000000000000000000"]}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 20.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 25.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 30.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 35.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 40.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 45.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 50.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 55.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 60.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 65.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 70.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 75.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 80.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 85.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 90.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 95.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 100.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 105.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 110.0, "packets": []}
+{"type": "poll_reply", "scenario": "webhid_busy", "t_ms": 115.0, "packets": []}

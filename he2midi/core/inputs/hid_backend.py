@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import sys
 import threading
 import time
 from typing import Callable, Sequence
@@ -52,6 +53,8 @@ class HidDeviceSession(DeviceSession):
         self._status: DeviceStatus = descriptor.status
         self._status_message: str = descriptor.status_message
         self._consecutive_misses: int = 0
+        self._consecutive_empty_push_reads: int = 0
+        self._ever_received_samples: bool = False
 
     @property
     def descriptor(self) -> InputDeviceDescriptor:
@@ -60,6 +63,10 @@ class HidDeviceSession(DeviceSession):
     @property
     def status(self) -> DeviceStatus:
         return self._status
+
+    @property
+    def status_message(self) -> str:
+        return self._status_message
 
     @property
     def is_running(self) -> bool:
@@ -75,6 +82,8 @@ class HidDeviceSession(DeviceSession):
         self._on_status = on_status
         self._stop_event.clear()
         self._consecutive_misses = 0
+        self._consecutive_empty_push_reads = 0
+        self._ever_received_samples = False
 
         path = self._descriptor.os_path
         path_bytes = path if isinstance(path, bytes) else str(path).encode("utf-8")
@@ -104,7 +113,17 @@ class HidDeviceSession(DeviceSession):
             raise DeviceBusyError(msg) from exc
 
         self._handle = handle
-        self._set_status(self._descriptor.status, self._descriptor.status_message)
+        override = self._adapter.initial_status_override()
+        if override is not None:
+            new_status, new_msg = override
+            self._descriptor = replace(
+                self._descriptor,
+                status=new_status,
+                status_message=new_msg,
+            )
+            self._set_status(new_status, new_msg)
+        else:
+            self._set_status(self._descriptor.status, self._descriptor.status_message)
 
     def start(self, on_samples: SampleCallback, on_status: StatusCallback) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -161,9 +180,25 @@ class HidDeviceSession(DeviceSession):
             )
             return []
 
+    def _handle_push_empty_read(self) -> None:
+        limit = self._adapter.silent_read_limit
+        if limit is None or self._ever_received_samples:
+            return
+        self._consecutive_empty_push_reads += 1
+        if (
+            self._consecutive_empty_push_reads >= limit
+            and self._status != self._adapter.silent_status
+        ):
+            self._set_status(
+                self._adapter.silent_status,
+                self._adapter.silent_message or self._descriptor.status_message,
+            )
+
     def _step_push(self, handle: HidHandle, ts: float) -> list[AnalogSample]:
-        first = handle.read(64, timeout_ms=self._read_timeout_ms)
+        report_size = max(1, int(self._adapter.read_report_size))
+        first = handle.read(report_size, timeout_ms=self._read_timeout_ms)
         if not first:
+            self._handle_push_empty_read()
             return []
 
         latest_by_key: dict[str, AnalogSample] = {}
@@ -176,13 +211,20 @@ class HidDeviceSession(DeviceSession):
             )
             for sample in parsed:
                 latest_by_key[sample.key_id] = sample
-            report = handle.read(64, timeout_ms=0)
+            report = handle.read(report_size, timeout_ms=0)
             if not report:
                 break
 
         samples = list(latest_by_key.values())
-        if samples and self._on_samples is not None:
-            self._on_samples(samples)
+        if samples:
+            self._ever_received_samples = True
+            self._consecutive_empty_push_reads = 0
+            if self._status == self._adapter.silent_status and self._status != DeviceStatus.READY:
+                self._set_status(DeviceStatus.READY, "")
+            if self._on_samples is not None:
+                self._on_samples(samples)
+        elif not self._ever_received_samples:
+            self._handle_push_empty_read()
         return samples
 
     def _step_polled(self, handle: HidHandle, ts: float) -> list[AnalogSample]:
@@ -193,17 +235,19 @@ class HidDeviceSession(DeviceSession):
         if watched is not None and len(watched) == 0:
             return []
 
+        self._adapter.last_poll_responded = False
         samples = self._adapter.poll_once(
             handle=handle,
             device_id=self._descriptor.device_id,
             watched_keys=watched,
             timestamp=ts,
         )
-        if samples:
+        responded = bool(samples) or bool(self._adapter.last_poll_responded)
+        if responded:
             self._consecutive_misses = 0
             if self._status == DeviceStatus.BUSY_IN_USE:
                 self._set_status(self._descriptor.status, self._descriptor.status_message)
-            if self._on_samples is not None:
+            if samples and self._on_samples is not None:
                 self._on_samples(samples)
             return samples
 
@@ -258,33 +302,50 @@ class HidBackend(AnalogInputBackend):
         except Exception:
             return []
 
+        plat = self._platform if self._platform is not None else sys.platform
+        raw_matches: list[tuple[HidDeviceInfo, HidProtocolAdapter, InputDeviceDescriptor]] = []
+        protocols_by_phys: dict[tuple[int, int, str], set[str]] = {}
+
+        for info in devices:
+            for adapter in self._adapters:
+                if not adapter.supports_platform(plat):
+                    continue
+                desc = adapter.match(info)
+                if desc is not None:
+                    raw_matches.append((info, adapter, desc))
+                    phys_key = (info.vendor_id, info.product_id, info.serial_number.strip())
+                    protocols_by_phys.setdefault(phys_key, set()).add(adapter.protocol_id)
+                    break
+
         matched: list[InputDeviceDescriptor] = []
         matched_vid_pid: set[tuple[int, int]] = set()
         seen_ids: dict[str, int] = {}
 
-        for info in devices:
-            for adapter in self._adapters:
-                desc = adapter.match(info)
-                if desc is not None:
-                    # Disambiguate multiple identical devices lacking unique serial numbers
-                    count = seen_ids.get(desc.device_id, 0) + 1
-                    seen_ids[desc.device_id] = count
-                    if count > 1:
-                        desc = replace(
-                            desc,
-                            device_id=f"{desc.device_id}#{count}",
-                            product_name=f"{desc.product_name} #{count}",
-                        )
-                    matched.append(desc)
-                    matched_vid_pid.add((info.vendor_id, info.product_id))
-                    break
+        for info, adapter, desc in raw_matches:
+            phys_key = (info.vendor_id, info.product_id, info.serial_number.strip())
+            if adapter.superseded_by and any(
+                sup in protocols_by_phys.get(phys_key, ()) for sup in adapter.superseded_by
+            ):
+                continue
+
+            # Disambiguate multiple identical devices lacking unique serial numbers
+            count = seen_ids.get(desc.device_id, 0) + 1
+            seen_ids[desc.device_id] = count
+            if count > 1:
+                desc = replace(
+                    desc,
+                    device_id=f"{desc.device_id}#{count}",
+                    product_name=f"{desc.product_name} #{count}",
+                )
+            matched.append(desc)
+            matched_vid_pid.add((info.vendor_id, info.product_id))
 
         # Emit deduplicated diagnostic descriptors for known unsupported / needs-vendor-sw boards
         seen_diag: set[tuple[int, int, str]] = set()
         for info in devices:
             if (info.vendor_id, info.product_id) in matched_vid_pid:
                 continue
-            diag = build_diagnostic_descriptor(info, platform=self._platform)
+            diag = build_diagnostic_descriptor(info, platform=plat)
             if diag is None:
                 continue
             dedup_key = (info.vendor_id, info.product_id, info.serial_number.strip())
@@ -302,9 +363,10 @@ class HidBackend(AnalogInputBackend):
                 f"No HID protocol adapter registered for protocol {descriptor.protocol_id!r}.",
                 status=DeviceStatus.UNSUPPORTED_HARDWARE,
             )
+        session_adapter = adapter.create_session_adapter(descriptor)
         return HidDeviceSession(
             descriptor=descriptor,
-            adapter=adapter,
+            adapter=session_adapter,
             transport=self._transport,
             clock=self._clock,
         )

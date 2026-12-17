@@ -171,6 +171,54 @@ _GAMEPAD_AXIS_LABELS: dict[str, str] = {
     "v": "Axis V",
 }
 
+_OEM_KEY_LABELS: dict[str, str] = {
+    "brightness_up": "Brightness Up",
+    "brightness_down": "Brightness Down",
+    "profile1": "Profile 1",
+    "profile2": "Profile 2",
+    "profile3": "Profile 3",
+    "profile_switch": "Profile Switch",
+    "fn": "Fn",
+}
+
+# AnalogSense / Wooting 0x3XX consumer scancodes modulo 0x100 -> full HID Usage Page 0x0C usage IDs
+_ANALOGSENSE_CONSUMER_OVERRIDES: dict[int, int] = {
+    0x323: 0x223,  # Browser Home
+    0x383: 0x183,  # Media Player
+    0x38A: 0x18A,  # Mail
+    0x392: 0x192,  # Calculator
+    0x394: 0x194,  # File Browser
+}
+
+_ANALOGSENSE_OEM_NAMES: dict[int, str] = {
+    0x401: "brightness_up",
+    0x402: "brightness_down",
+    0x403: "profile1",
+    0x404: "profile2",
+    0x405: "profile3",
+    0x408: "profile_switch",
+    0x409: "fn",
+}
+
+
+def analogsense_scancode_to_key_id(scancode: int) -> str | None:
+    """Convert an AnalogSense / Wooting scancode (0x07, 0x3XX media, 0x4XX OEM) to canonical KeyId."""
+    if scancode <= 0:
+        return None
+    hi = (scancode >> 8) & 0xFF
+    lo = scancode & 0xFF
+    if hi == 0:
+        return hid_key_id(HID_USAGE_PAGE_KEYBOARD, lo)
+    if hi == 0x03:
+        usage_id = _ANALOGSENSE_CONSUMER_OVERRIDES.get(scancode, lo)
+        return hid_key_id(HID_USAGE_PAGE_CONSUMER, usage_id)
+    if hi == 0x04:
+        oem_name = _ANALOGSENSE_OEM_NAMES.get(scancode)
+        if oem_name is not None:
+            return f"vendor:oem:{oem_name}"
+        return f"vendor:oem:{scancode:03x}"
+    return f"vendor:scancode:{scancode:04x}"
+
 
 def hid_key_id(usage_page: int, usage_id: int) -> str:
     """Build canonical HID KeyId string such as 'hid:07:e0' or 'hid:0c:e2'."""
@@ -209,6 +257,8 @@ def format_key_label(key_id: str) -> str:
                 return f"Sayo Key {int(raw_idx) + 1}"
             except ValueError:
                 return f"Sayo Key {raw_idx}"
+        if vendor == "oem":
+            return _OEM_KEY_LABELS.get(raw_idx, f"OEM {raw_idx.upper()}")
         return f"{vendor.capitalize()} {raw_idx}"
 
     if ns == "matrix" and len(parts) == 2:

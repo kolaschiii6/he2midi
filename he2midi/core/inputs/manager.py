@@ -138,10 +138,13 @@ class DeviceManager:
             self._handle_status(descriptor.device_id, DeviceStatus.ERROR, str(exc))
             return None
 
+        effective_desc = session.descriptor
+        effective_status = getattr(session, "status", effective_desc.status)
+        effective_msg = getattr(session, "status_message", effective_desc.status_message)
         with self._lock:
-            self._descriptors[descriptor.device_id] = descriptor
+            self._descriptors[descriptor.device_id] = effective_desc
             self._sessions[descriptor.device_id] = session
-            self._statuses[descriptor.device_id] = (descriptor.status, descriptor.status_message)
+            self._statuses[descriptor.device_id] = (effective_status, effective_msg)
         return session
 
     def open_all_ready(self, start_thread: bool = True) -> list[InputDeviceDescriptor]:
@@ -152,7 +155,7 @@ class DeviceManager:
             if desc.status in (DeviceStatus.READY, DeviceStatus.POLLING_STOCK_WARNING):
                 session = self.open_device(desc, start_thread=start_thread)
                 if session is not None:
-                    opened.append(desc)
+                    opened.append(session.descriptor)
         return opened
 
     def close_device(self, device_id: str) -> None:

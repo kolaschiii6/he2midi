@@ -1,0 +1,5 @@
+{"type": "device", "path": "fake://nuphy-air75-he", "vendor_id": 6645, "product_id": 24864, "usage_page": 1, "usage": 0, "interface_number": 1, "manufacturer": "NuPhy", "product": "NuPhy Air75 HE", "serial": "NUPHY-AIR75-01"}
+{"type": "rx", "scenario": "chord_and_iso", "t_ms": 0.0, "packets": ["a0100100032000000000000000000000", "a0100064064000000000000000000000"]}
+{"type": "rx", "scenario": "chord_and_iso", "t_ms": 10.0, "packets": ["a010200004b000000000000000000000", "a0100032064000000000000000000000", "a0100031032000000000000000000000", "a010ff05064000000000000000000000"]}
+{"type": "rx", "scenario": "chord_and_iso", "t_ms": 20.0, "packets": ["a0100100000000000000000000000000"]}
+{"type": "rx", "scenario": "chord_and_iso", "t_ms": 30.0, "packets": ["a0100064000000000000000000000000"]}

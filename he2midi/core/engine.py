@@ -120,15 +120,18 @@ class _LearnCaptureState:
             for s in samples:
                 key = (s.device_id, s.key_id)
                 desc = self._descriptor_lookup(s.device_id)
-                is_push = desc is not None and desc.transport_mode == TransportMode.PUSH
+                zero_rest_baseline = desc is not None and (
+                    desc.transport_mode == TransportMode.PUSH
+                    or (desc.backend == "hid" and desc.is_precalibrated)
+                )
 
                 st = self.stats.get(key)
                 if st is None:
-                    # Push keyboards omit resting 0.0 packets, so baseline is always 0.0.
-                    # Polled/gamepad devices continuously emit resting values (e.g. stick at 0.5).
-                    baseline = 0.0 if is_push else s.normalized
-                    min_norm = 0.0 if is_push else s.normalized
-                    min_raw = 0.0 if is_push else s.raw_value
+                    # Precalibrated HE keyboards (push or sparse-polled) rest at 0.0 and may
+                    # omit untouched keys; gamepads/sticks continuously emit resting centers (e.g. 0.5).
+                    baseline = 0.0 if zero_rest_baseline else s.normalized
+                    min_norm = 0.0 if zero_rest_baseline else s.normalized
+                    min_raw = 0.0 if zero_rest_baseline else s.raw_value
                     st = _KeyCaptureStats(
                         device_id=s.device_id,
                         key_id=s.key_id,
