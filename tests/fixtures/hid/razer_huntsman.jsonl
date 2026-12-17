@@ -1,0 +1,6 @@
+{"type": "device", "path": "fake://razer-huntsman-v2", "vendor_id": 5426, "product_id": 614, "usage_page": 1, "usage": 0, "interface_number": 1, "manufacturer": "Razer", "product": "Razer Huntsman V2 Analog", "serial": "RAZER-HV2-01"}
+{"type": "rx", "scenario": "v2_chord_and_iso", "t_ms": 0.0, "packets": ["0100040000000000", "071f802ac82dff3aff0000000000000000000000000000"]}
+{"type": "rx", "scenario": "v2_chord_and_iso", "t_ms": 10.0, "packets": ["073aff0000000000000000000000000000000000000000"]}
+{"type": "rx", "scenario": "v2_chord_and_iso", "t_ms": 20.0, "packets": ["0700000000000000000000000000000000000000000000"]}
+{"type": "rx", "scenario": "v3_pro_chord", "t_ms": 0.0, "packets": ["0b3a80002dff01000000000000000000000000000000000000000000000000000000000000000000000000000000"]}
+{"type": "rx", "scenario": "v3_pro_chord", "t_ms": 10.0, "packets": ["0b000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"]}

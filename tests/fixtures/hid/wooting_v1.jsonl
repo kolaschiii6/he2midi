@@ -1,0 +1,4 @@
+{"type": "device", "path": "fake://wooting-one-v1", "vendor_id": 1003, "product_id": 65281, "usage_page": 65364, "usage": 1, "interface_number": 2, "manufacturer": "Wooting", "product": "Wooting One", "serial": "W1-FIXTURE-01"}
+{"type": "rx", "scenario": "normal_press", "t_ms": 0.0, "packets": ["0004400004800064ff000000000000000000000000000000000000000000000000000000000000000000000000000000"]}
+{"type": "rx", "scenario": "normal_press", "t_ms": 10.0, "packets": ["0004ff000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"]}
+{"type": "rx", "scenario": "normal_press", "t_ms": 20.0, "packets": ["000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"]}

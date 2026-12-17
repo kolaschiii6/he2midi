@@ -8,7 +8,12 @@ from he2midi.core.inputs.base import DeviceStatus
 from he2midi.core.inputs.hardware_db import build_diagnostic_descriptor, lookup_hardware
 from he2midi.core.inputs.hid_backend import HidBackend
 from he2midi.core.inputs.hid_transport import FakeHidTransport, HidDeviceInfo
-from he2midi.core.inputs.keycodes import format_hid_usage_label, format_key_label, hid_key_id
+from he2midi.core.inputs.keycodes import (
+    analogsense_scancode_to_key_id,
+    format_hid_usage_label,
+    format_key_label,
+    hid_key_id,
+)
 
 
 class TestKeycodes(unittest.TestCase):
@@ -33,6 +38,13 @@ class TestKeycodes(unittest.TestCase):
         self.assertEqual(format_key_label("gamepad:xinput:1:rx"), "XInput 2 · Right Stick X")
         self.assertEqual(format_key_label("gamepad:dinput:0:x"), "Joystick 1 · Axis X")
         self.assertEqual(format_hid_usage_label(0x07, 0xFF), "HID 07:FF")
+        self.assertEqual(analogsense_scancode_to_key_id(0x04), "hid:07:04")
+        self.assertEqual(analogsense_scancode_to_key_id(0x64), "hid:07:64")
+        self.assertEqual(analogsense_scancode_to_key_id(0x3CD), "hid:0c:cd")
+        self.assertEqual(analogsense_scancode_to_key_id(0x394), "hid:0c:194")
+        self.assertEqual(analogsense_scancode_to_key_id(0x409), "vendor:oem:fn")
+        self.assertEqual(format_key_label("vendor:oem:fn"), "Fn")
+        self.assertEqual(format_key_label("vendor:oem:profile1"), "Profile 1")
 
 
 class TestHardwareDb(unittest.TestCase):

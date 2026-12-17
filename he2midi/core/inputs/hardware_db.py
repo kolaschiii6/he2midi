@@ -11,7 +11,7 @@ from .hid_transport import HidDeviceInfo
 
 SupportLevel = Literal["native", "caveat", "unsupported"]
 
-KEYCHRON_CUSTOM_FW_URL = "https://github.com/Sainan/AnalogSense.js#keychron--lemokey"
+KEYCHRON_CUSTOM_FW_URL = "https://analogsense.org/firmware/"
 
 
 @dataclass(frozen=True)
@@ -115,15 +115,68 @@ HARDWARE_DB: tuple[HardwareEntry, ...] = (
         ),
         help_url=KEYCHRON_CUSTOM_FW_URL,
     ),
+    # Razer Huntsman Analog family (exact analog PIDs to avoid matching Razer mice/headsets)
     HardwareEntry(
         vendor_id=0x1532,
-        product_id=None,
+        product_id=0x0266,
         vendor_name="Razer",
-        model_name="Razer Huntsman Analog",
+        model_name="Razer Huntsman V2 Analog",
         support_level="caveat",
         default_status=DeviceStatus.NEEDS_VENDOR_SOFTWARE,
         status_message=(
-            "Razer analog keyboard detected — install and start Razer Synapse on Windows "
+            "Razer Huntsman V2 Analog detected — install and start Razer Synapse on Windows "
+            "to enable analog HID output."
+        ),
+        windows_only=True,
+    ),
+    HardwareEntry(
+        vendor_id=0x1532,
+        product_id=0x0282,
+        vendor_name="Razer",
+        model_name="Razer Huntsman Mini Analog",
+        support_level="caveat",
+        default_status=DeviceStatus.NEEDS_VENDOR_SOFTWARE,
+        status_message=(
+            "Razer Huntsman Mini Analog detected — install and start Razer Synapse on Windows "
+            "to enable analog HID output."
+        ),
+        windows_only=True,
+    ),
+    HardwareEntry(
+        vendor_id=0x1532,
+        product_id=0x02A6,
+        vendor_name="Razer",
+        model_name="Razer Huntsman V3 Pro",
+        support_level="caveat",
+        default_status=DeviceStatus.NEEDS_VENDOR_SOFTWARE,
+        status_message=(
+            "Razer Huntsman V3 Pro detected — install and start Razer Synapse on Windows "
+            "to enable analog HID output."
+        ),
+        windows_only=True,
+    ),
+    HardwareEntry(
+        vendor_id=0x1532,
+        product_id=0x02A7,
+        vendor_name="Razer",
+        model_name="Razer Huntsman V3 Pro Tenkeyless",
+        support_level="caveat",
+        default_status=DeviceStatus.NEEDS_VENDOR_SOFTWARE,
+        status_message=(
+            "Razer Huntsman V3 Pro Tenkeyless detected — install and start Razer Synapse on Windows "
+            "to enable analog HID output."
+        ),
+        windows_only=True,
+    ),
+    HardwareEntry(
+        vendor_id=0x1532,
+        product_id=0x02B0,
+        vendor_name="Razer",
+        model_name="Razer Huntsman V3 Pro Mini",
+        support_level="caveat",
+        default_status=DeviceStatus.NEEDS_VENDOR_SOFTWARE,
+        status_message=(
+            "Razer Huntsman V3 Pro Mini detected — install and start Razer Synapse on Windows "
             "to enable analog HID output."
         ),
         windows_only=True,

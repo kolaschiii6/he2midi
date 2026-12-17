@@ -66,6 +66,19 @@ class LoadedHidFixture:
 
         return FakeHidHandle(read_queue=initial_queue, on_write=_on_write)
 
+    def build_push_handle(self) -> FakeHidHandle:
+        """Create an initially empty FakeHidHandle for step-by-step timestamped push replay."""
+        return FakeHidHandle()
+
+    @staticmethod
+    def feed_step(handle: FakeHidHandle, step: FixtureStep) -> None:
+        """Deliver one push fixture step's packets or error into a FakeHidHandle."""
+        if step.kind == "error":
+            handle.push_input_report(OSError(step.error_message or "Simulated HID disconnect"))
+            return
+        for pkt in step.packets:
+            handle.push_input_report(pkt)
+
 
 def load_hid_fixture(path: Path, scenario: str | None = None) -> LoadedHidFixture:
     """Load a JSONL HID capture fixture, optionally filtering to a named scenario."""

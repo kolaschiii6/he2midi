@@ -18,7 +18,12 @@ from .gamepad_win import GamepadDeviceSession, GamepadPoller, GamepadWinBackend
 from .hardware_db import HARDWARE_DB, HardwareEntry, build_diagnostic_descriptor, lookup_hardware
 from .hid_backend import HidBackend, HidDeviceSession
 from .hid_transport import FakeHidHandle, FakeHidTransport, HidApiTransport, HidDeviceInfo, HidHandle, HidTransport
-from .keycodes import format_hid_usage_label, format_key_label, hid_key_id
+from .keycodes import (
+    analogsense_scancode_to_key_id,
+    format_hid_usage_label,
+    format_key_label,
+    hid_key_id,
+)
 from .manager import DeviceManager, create_default_device_manager
 
 __all__ = [
@@ -48,6 +53,7 @@ __all__ = [
     "SampleCallback",
     "StatusCallback",
     "TransportMode",
+    "analogsense_scancode_to_key_id",
     "build_diagnostic_descriptor",
     "create_default_device_manager",
     "format_hid_usage_label",
