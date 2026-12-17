@@ -5,13 +5,13 @@ from __future__ import annotations
 import struct
 import hid
 
-from .base import AnalogInputBackend
+from .base import DeviceBusyError, LegacyAnalogInputBackend
 
 SAYO_VID = 0x8089
 CMD_ANALOG_KEY_INFO = 0x1C
 
 
-class SayoDeviceBusyError(RuntimeError):
+class SayoDeviceBusyError(DeviceBusyError):
     """Raised when SayoDevice HID interface is locked (e.g., by sayodevice.com WebHID)."""
 
 
@@ -29,7 +29,7 @@ def _build_v2_read_packet(cmd_id: int, index: int = 0, echo: int = 3) -> bytes:
     return bytes(buf)
 
 
-class SayoHidBackend(AnalogInputBackend):
+class SayoHidBackend(LegacyAnalogInputBackend):
     """Reads firmware-calibrated Hall Effect switch travel (microns) from SayoDevice O3C."""
 
     name = "sayo_hid"

@@ -1,22 +1,29 @@
-"""Real-time 500 Hz Hall Effect -> DSP -> Windows MIDI CC Engine."""
+"""Real-time 500 Hz Hall Effect -> DSP -> Cross-Platform MIDI CC Engine."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import sys
 import threading
 import time
-from dataclasses import dataclass
 
-from .config import AppConfig
+from .config import (
+    AppConfig,
+    _DINPUT_AXES,
+    _XINPUT_AXES,
+    legacy_channel_index_from_source,
+)
 from .dsp import PedalDSP
-from .inputs.base import AnalogInputBackend
+from .inputs.base import LegacyAnalogInputBackend
 from .inputs.gamepad_win import GamepadWinBackend
 from .inputs.sayo_hid import SayoHidBackend
-from .midi_winmm import WinMMMidiOut, find_preferred_port
+from .midi import MidiOutputBackend, create_midi_backend
 
 
 @dataclass
 class EngineSnapshot:
     raw_value: float = 0.0
+    raw_unit: str = "norm"
     normalized_travel: float = 0.0
     cc_value: int = 0
     gate_value: int = 0
@@ -30,47 +37,72 @@ class EngineSnapshot:
 class MidiEngine:
     """Runs the input -> DSP -> MIDI loop on a dedicated 500 Hz daemon thread."""
 
-    def __init__(self, config: AppConfig) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        midi: MidiOutputBackend | None = None,
+    ) -> None:
         self.config = config
-        self.midi = WinMMMidiOut()
-        self.dsp = PedalDSP(config.dsp)
-        self._backend: AnalogInputBackend | None = None
+        self.midi: MidiOutputBackend = midi if midi is not None else create_midi_backend()
+        self.dsp = PedalDSP(config.active_binding.dsp)
+        self._backend: LegacyAnalogInputBackend | None = None
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._learn_mute_until: float = 0.0
-        self.snapshot = EngineSnapshot()
+        self.snapshot = EngineSnapshot(raw_unit=config.active_binding.source.raw_unit)
 
     def connect_midi(self) -> bool:
-        match = find_preferred_port(self.config.midi.port_name)
-        if match is None:
+        pref = self.config.midi.port_name
+        try:
+            if not pref and self.midi.supports_virtual_port:
+                info = self.midi.open_virtual_port(self.config.midi.virtual_port_name or "he2midi")
+                self.snapshot.midi_connected = True
+                self.snapshot.midi_port_name = info.name
+                return True
+
+            match = self.midi.find_preferred_port(pref)
+            if match is None:
+                self.snapshot.midi_connected = False
+                self.snapshot.midi_port_name = ""
+                return False
+
+            info = self.midi.open_port(match.port_id)
+            self.config.midi.port_name = info.name
+            self.snapshot.midi_connected = True
+            self.snapshot.midi_port_name = info.name
+            return True
+        except Exception as exc:
             self.snapshot.midi_connected = False
             self.snapshot.midi_port_name = ""
+            self.snapshot.status_message = str(exc)
             return False
-        port_id, port_name = match
-        self.midi.open(port_id, port_name)
-        self.config.midi.port_name = port_name
-        self.snapshot.midi_connected = True
-        self.snapshot.midi_port_name = port_name
-        return True
+
+    def _build_legacy_backend_order(self, pref: str) -> list[LegacyAnalogInputBackend]:
+        candidates: list[LegacyAnalogInputBackend] = []
+        if pref in ("gamepad", "gamepad_win"):
+            if sys.platform == "win32":
+                candidates.append(GamepadWinBackend())
+            candidates.append(SayoHidBackend())
+        else:
+            candidates.append(SayoHidBackend())
+            if sys.platform == "win32":
+                candidates.append(GamepadWinBackend())
+        return candidates
 
     def connect_input(self) -> bool:
-        pref = self.config.input.backend
-        order: list[AnalogInputBackend]
-        if pref == "sayo_hid":
-            order = [SayoHidBackend(), GamepadWinBackend()]
-        elif pref == "gamepad":
-            order = [GamepadWinBackend(), SayoHidBackend()]
-        else:
-            order = [SayoHidBackend(), GamepadWinBackend()]
+        binding = self.config.active_binding
+        ch_idx = legacy_channel_index_from_source(binding.source)
+        order = self._build_legacy_backend_order(binding.source.backend)
 
         for backend in order:
             try:
                 if backend.open():
                     if isinstance(backend, SayoHidBackend):
-                        backend.set_active_key(self.config.input.channel_index)
+                        backend.set_active_key(ch_idx)
                     self._backend = backend
                     self.snapshot.input_connected = True
                     self.snapshot.input_backend = backend.name
+                    self.snapshot.raw_unit = binding.source.raw_unit
                     return True
             except Exception as exc:
                 self.snapshot.status_message = str(exc)
@@ -80,14 +112,12 @@ class MidiEngine:
 
     def detect_and_calibrate(self, duration_sec: float = 4.0) -> tuple[bool, str]:
         """Monitor all available backends and auto-bind + calibrate the most active switch."""
-        # Close active backend first so detection has exclusive access to HID responses
         if self._backend is not None:
             self._backend.close()
             self._backend = None
 
-        backends: list[AnalogInputBackend] = []
-        for cls in (SayoHidBackend, GamepadWinBackend):
-            b = cls()
+        backends: list[LegacyAnalogInputBackend] = []
+        for b in self._build_legacy_backend_order("auto"):
             try:
                 if b.open():
                     backends.append(b)
@@ -134,18 +164,47 @@ class MidiEngine:
             return False, "No analog switch movement detected. Try pressing firmly and releasing."
 
         b_name, ch_idx = best_key
-        self.config.input.backend = b_name
-        self.config.input.channel_index = ch_idx
-        self.config.input.raw_min = mins[best_key]
-        self.config.input.raw_max = maxs[best_key]
+        binding = self.config.active_binding
+        if b_name == "sayo_hid":
+            binding.source.backend = "hid"
+            binding.source.protocol_id = "sayo_v2"
+            binding.source.key_id = f"vendor:sayo:{ch_idx}"
+            binding.source.key_label = f"Sayo Key {ch_idx + 1}"
+            binding.source.raw_unit = "um"
+        else:
+            binding.source.backend = "gamepad_win"
+            if ch_idx < 100:
+                ctrl = ch_idx // 6
+                axis = _XINPUT_AXES[ch_idx % 6]
+                binding.source.protocol_id = "xinput"
+                binding.source.key_id = f"gamepad:xinput:{ctrl}:{axis}"
+                binding.source.key_label = f"XInput {ctrl + 1} · {axis.upper()}"
+            else:
+                offset = ch_idx - 100
+                ctrl = offset // 6
+                axis = _DINPUT_AXES[offset % 6]
+                binding.source.protocol_id = "dinput"
+                binding.source.key_id = f"gamepad:dinput:{ctrl}:{axis}"
+                binding.source.key_label = f"Joystick {ctrl + 1} · {axis.upper()}"
+            binding.source.raw_unit = "axis"
+
+        binding.source.raw_min = mins[best_key]
+        binding.source.raw_max = maxs[best_key]
+        binding.source.use_custom_range = True
+
+        self.dsp.cfg = binding.dsp
         self.dsp.reset()
         self.connect_input()
-        return True, f"Bound {b_name} key {ch_idx} (range {mins[best_key]:.0f} -> {maxs[best_key]:.0f})"
+        return (
+            True,
+            f"Bound {binding.source.key_label or b_name} (range {mins[best_key]:.0f} -> {maxs[best_key]:.0f})",
+        )
 
     def trigger_learn_sweep(self) -> None:
         """Temporarily mute live sensor output and send a clean 0->127->0 CC sweep."""
         self._learn_mute_until = time.perf_counter() + 1.0
-        self.midi.send_learn_sweep(self.config.midi.channel, self.config.midi.cc_number)
+        midi_target = self.config.active_binding.midi
+        self.midi.send_learn_sweep(midi_target.channel, midi_target.cc_number)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -163,7 +222,8 @@ class MidiEngine:
         self.midi.close()
 
     def _run_loop(self) -> None:
-        target_dt = 0.002  # 500 Hz
+        tick_hz = max(50, min(2000, int(self.config.backends.engine_tick_hz)))
+        target_dt = 1.0 / tick_hz
         last_ts = time.perf_counter()
 
         while not self._stop_event.is_set():
@@ -172,13 +232,17 @@ class MidiEngine:
             last_ts = now
 
             if self._backend is not None and now >= self._learn_mute_until:
+                binding = self.config.active_binding
+                ch_idx = legacy_channel_index_from_source(binding.source)
                 channels = self._backend.read_channels()
-                raw = channels.get(self.config.input.channel_index, self.config.input.raw_min)
-                span = max(1e-6, self.config.input.raw_max - self.config.input.raw_min)
-                raw_norm = (raw - self.config.input.raw_min) / span
+                raw = channels.get(ch_idx, binding.source.raw_min)
+                span = max(1e-6, binding.source.raw_max - binding.source.raw_min)
+                raw_norm = (raw - binding.source.raw_min) / span
 
+                self.dsp.cfg = binding.dsp
                 out = self.dsp.process(raw_norm, dt, now)
                 self.snapshot.raw_value = raw
+                self.snapshot.raw_unit = binding.source.raw_unit
                 self.snapshot.normalized_travel = out.normalized_travel
                 self.snapshot.cc_value = out.cc_value
                 self.snapshot.gate_value = out.gate_value
@@ -186,14 +250,14 @@ class MidiEngine:
                 if self.midi.is_open:
                     if out.cc_changed:
                         self.midi.send_cc(
-                            self.config.midi.channel,
-                            self.config.midi.cc_number,
+                            binding.midi.channel,
+                            binding.midi.cc_number,
                             out.cc_value,
                         )
-                    if self.config.dsp.gate_enabled and out.gate_changed:
+                    if binding.dsp.gate_enabled and out.gate_changed:
                         self.midi.send_cc(
-                            self.config.midi.channel,
-                            self.config.dsp.gate_cc,
+                            binding.midi.channel,
+                            binding.dsp.gate_cc,
                             out.gate_value,
                         )
 
