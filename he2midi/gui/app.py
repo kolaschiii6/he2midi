@@ -41,23 +41,34 @@ _LABEL_TO_MODE = {v: k for k, v in _MODE_LABELS.items()}
 _LOOPMIDI_URL = "https://www.tobias-erichsen.de/software/loopmidi.html"
 
 # Clean dual-mode palette: (light_mode, dark_mode)
-_BG_APP = ("#F4F5F7", "#0E0F12")
-_BG_CARD = ("#FFFFFF", "#181A1F")
-_BORDER_CARD = ("#E2E5EB", "#282B33")
-_TEXT_MUTED = ("#5A6270", "#9AA3B2")
+_BG_APP = ("#F4F5F7", "#0C0C0C")
+_BG_CARD = ("#FFFFFF", "#161616")
+_BORDER_CARD = ("#E2E5EB", "#262626")
+_TEXT_MUTED = ("#5A6270", "#9A9A9A")
 _ACCENT = "#FDECE2"
 _ACCENT_HOVER = "#F2D4C3"
 _ACCENT_TEXT = "#18181B"
-_MENU_FG = ("#EFEFF2", "#242730")
-_MENU_BTN = ("#E2E4E9", "#323642")
-_MENU_BTN_HOVER = ("#D5D8DF", "#3E4352")
-_MENU_TEXT = ("#18181B", "#F3F4F6")
-_SEG_TRACK = ("#E5E7EB", "#242730")
-_SEG_HOVER = ("#D5D9E0", "#2F3440")
-_SEG_TEXT_UNSEL = ("#374151", "#D1D5DB")
+_MENU_FG = ("#EFEFF2", "#222222")
+_MENU_BTN = ("#E2E4E9", "#303030")
+_MENU_BTN_HOVER = ("#D5D8DF", "#3D3D3D")
+_MENU_TEXT = ("#18181B", "#F2F2F2")
+_SEG_TRACK = ("#E5E7EB", "#202020")
+_SEG_HOVER = ("#D5D9E0", "#2E2E2E")
+_SEG_TEXT_UNSEL = ("#374151", "#D4D4D4")
+_BTN_SECONDARY_FG = ("#DCDEE3", "#262626")
+_BTN_SECONDARY_HOVER = ("#CFD2D9", "#343434")
+_BTN_SECONDARY_TEXT = ("#18181B", "#F0F0F0")
+_BTN_OUTLINE_HOVER = ("#E4E6EB", "#222222")
+_METER_TRACK = ("#E2E5EB", "#2A2A2A")
+_SWITCH_TRACK = ("#C8CCD4", "#333333")
+_SWITCH_KNOB = ("#525252", "#E5E5E5")
+_SWITCH_KNOB_HOVER = ("#3A3A3A", "#FFFFFF")
+_ENTRY_FG = ("#F9F9FA", "#1F1F1F")
+_ENTRY_BORDER = ("#D0D4DC", "#363636")
+_ENTRY_TEXT = ("#18181B", "#F2F2F2")
 
-_BADGE_BG = ("#ECEFF4", "#242834")
-_BADGE_TEXT = ("#374151", "#CBD5E1")
+_BADGE_BG = ("#ECEFF4", "#242424")
+_BADGE_TEXT = ("#374151", "#D4D4D4")
 _BADGE_WARN_BG = ("#FEF3C7", "#332610")
 _BADGE_WARN_TEXT = ("#92400E", "#FCD34D")
 _BADGE_ERR_BG = ("#FEE2E2", "#351A1C")
@@ -89,6 +100,42 @@ def _find_icon_path() -> Path | None:
             candidate = root / filename
             if candidate.is_file():
                 return candidate
+    return None
+
+
+def _apply_window_icon(window: tk.Misc, *, is_closed=lambda: False) -> tk.PhotoImage | None:
+    """Apply the custom he2midi app icon to a CTk or CTkToplevel window."""
+    icon_path = _find_icon_path()
+    if icon_path is None:
+        return None
+    icon_str = str(icon_path)
+
+    if sys.platform == "win32" and icon_path.suffix.lower() == ".ico":
+        def _set_win() -> None:
+            if is_closed():
+                return
+            try:
+                if window.winfo_exists():
+                    window.iconbitmap(icon_str)
+            except Exception:
+                pass
+
+        _set_win()
+        # Re-apply after CTk / CTkToplevel's delayed default icon hook (~200ms) on Windows
+        try:
+            window.after(250, _set_win)
+        except Exception:
+            pass
+        return None
+
+    if icon_path.suffix.lower() == ".png":
+        try:
+            photo = tk.PhotoImage(file=icon_str)
+            window.iconphoto(True, photo)
+            return photo
+        except Exception:
+            return None
+
     return None
 
 
@@ -176,12 +223,14 @@ class _BindKeyDialog(ctk.CTkToplevel):
         self._on_finished = on_finished
         self._closed = False
         self._after_id: str | None = None
+        self._icon_photo: tk.PhotoImage | None = None
 
         self.title("Bind Analog Key")
         self.geometry("430x220")
         self.resizable(False, False)
         self.configure(fg_color=_BG_APP)
         self.transient(parent)
+        self._icon_photo = _apply_window_icon(self, is_closed=lambda: self._closed)
 
         self.grid_columnconfigure(0, weight=1)
         card = ctk.CTkFrame(
@@ -209,7 +258,13 @@ class _BindKeyDialog(ctk.CTkToplevel):
         )
         self._preview_label.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 8))
 
-        self._progress = ctk.CTkProgressBar(card, height=8, corner_radius=3, progress_color=_ACCENT)
+        self._progress = ctk.CTkProgressBar(
+            card,
+            height=8,
+            corner_radius=3,
+            fg_color=_METER_TRACK,
+            progress_color=_ACCENT,
+        )
         self._progress.set(0.0)
         self._progress.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
 
@@ -230,9 +285,9 @@ class _BindKeyDialog(ctk.CTkToplevel):
             height=28,
             corner_radius=4,
             font=ctk.CTkFont(size=12),
-            fg_color=("gray85", "#2A2E37"),
-            hover_color=("gray78", "#353A46"),
-            text_color=("gray15", "gray92"),
+            fg_color=_BTN_SECONDARY_FG,
+            hover_color=_BTN_SECONDARY_HOVER,
+            text_color=_BTN_SECONDARY_TEXT,
             command=self._on_cancel,
         )
         # Prevent Space/Enter from triggering Cancel while binding those keys
@@ -319,11 +374,13 @@ class _BindKeyDialog(ctk.CTkToplevel):
 class He2MidiApp(ctk.CTk):
     """Single-window desktop UI wrapping MidiEngine."""
 
-    def __init__(self, reset_config: bool = False) -> None:
+    def __init__(self, reset_config: bool = False, no_wooting_sdk: bool = False) -> None:
         if reset_config:
             AppConfig.delete()
 
         self.cfg, self._config_existed = AppConfig.load()
+        if no_wooting_sdk:
+            self.cfg.backends.enable_wooting_sdk = False
         ctk.set_appearance_mode(self.cfg.ui.theme)
         ctk.set_default_color_theme("blue")
 
@@ -369,28 +426,9 @@ class He2MidiApp(ctk.CTk):
         self.after(33, self._poll_snapshot)
 
     def _apply_window_icon(self) -> None:
-        icon_path = _find_icon_path()
-        if icon_path is None:
-            return
-        icon_str = str(icon_path)
-
-        if sys.platform == "win32" and icon_path.suffix.lower() == ".ico":
-            def _set_win() -> None:
-                if not self._closing:
-                    try:
-                        self.iconbitmap(icon_str)
-                    except Exception:
-                        pass
-
-            _set_win()
-            # Re-apply after CTk's delayed default icon hook (~200ms) on Windows
-            self.after(250, _set_win)
-        elif icon_path.suffix.lower() == ".png":
-            try:
-                self._icon_photo = tk.PhotoImage(file=icon_str)
-                self.iconphoto(True, self._icon_photo)
-            except Exception:
-                pass
+        photo = _apply_window_icon(self, is_closed=lambda: self._closing)
+        if photo is not None:
+            self._icon_photo = photo
 
     # ------------------------------------------------------------------ UI Build
     def _build_ui(self) -> None:
@@ -458,9 +496,9 @@ class He2MidiApp(ctk.CTk):
             height=28,
             corner_radius=4,
             font=ctk.CTkFont(size=12),
-            fg_color=("gray85", "#2A2E37"),
-            hover_color=("gray78", "#353A46"),
-            text_color=("gray15", "gray92"),
+            fg_color=_BTN_SECONDARY_FG,
+            hover_color=_BTN_SECONDARY_HOVER,
+            text_color=_BTN_SECONDARY_TEXT,
             command=self._refresh_midi_ports,
         ).grid(row=0, column=2, sticky="e", padx=(0, 14), pady=(12, 6))
 
@@ -522,9 +560,9 @@ class He2MidiApp(ctk.CTk):
             height=24,
             corner_radius=4,
             font=ctk.CTkFont(size=11),
-            fg_color=("gray85", "#2A2E37"),
-            hover_color=("gray78", "#353A46"),
-            text_color=("gray15", "gray92"),
+            fg_color=_BTN_SECONDARY_FG,
+            hover_color=_BTN_SECONDARY_HOVER,
+            text_color=_BTN_SECONDARY_TEXT,
             command=self._on_reconnect_inputs,
         )
         self.reconnect_btn.grid(row=0, column=2, sticky="e")
@@ -585,9 +623,9 @@ class He2MidiApp(ctk.CTk):
             height=34,
             corner_radius=4,
             font=ctk.CTkFont(size=12, weight="bold"),
-            fg_color=("gray85", "#2A2E37"),
-            hover_color=("gray78", "#353A46"),
-            text_color=("gray15", "gray92"),
+            fg_color=_BTN_SECONDARY_FG,
+            hover_color=_BTN_SECONDARY_HOVER,
+            text_color=_BTN_SECONDARY_TEXT,
             command=self._on_learn_sweep,
         )
         self.learn_btn.grid(row=0, column=1, sticky="ew", padx=(3, 3))
@@ -602,7 +640,7 @@ class He2MidiApp(ctk.CTk):
             border_width=1,
             border_color=_BORDER_CARD,
             text_color=_TEXT_MUTED,
-            hover_color=("gray88", "#23262F"),
+            hover_color=_BTN_OUTLINE_HOVER,
             command=self._on_calibrate_range,
         )
         self.calibrate_btn.grid(row=0, column=2, sticky="ew", padx=(6, 0))
@@ -621,7 +659,13 @@ class He2MidiApp(ctk.CTk):
         self.travel_val_label = ctk.CTkLabel(trv_head, text="0%", font=ctk.CTkFont(size=11, weight="bold"))
         self.travel_val_label.grid(row=0, column=1, sticky="e")
 
-        self.travel_bar = ctk.CTkProgressBar(meter_frame, height=8, corner_radius=3, progress_color=_ACCENT)
+        self.travel_bar = ctk.CTkProgressBar(
+            meter_frame,
+            height=8,
+            corner_radius=3,
+            fg_color=_METER_TRACK,
+            progress_color=_ACCENT,
+        )
         self.travel_bar.set(0.0)
         self.travel_bar.grid(row=1, column=0, sticky="ew", pady=(2, 8))
 
@@ -635,7 +679,13 @@ class He2MidiApp(ctk.CTk):
         self.cc_val_label = ctk.CTkLabel(cc_head, text="0", font=ctk.CTkFont(size=11, weight="bold"))
         self.cc_val_label.grid(row=0, column=1, sticky="e")
 
-        self.cc_bar = ctk.CTkProgressBar(meter_frame, height=8, corner_radius=3, progress_color=_ACCENT)
+        self.cc_bar = ctk.CTkProgressBar(
+            meter_frame,
+            height=8,
+            corner_radius=3,
+            fg_color=_METER_TRACK,
+            progress_color=_ACCENT,
+        )
         self.cc_bar.set(0.0)
         self.cc_bar.grid(row=3, column=0, sticky="ew", pady=(2, 0))
 
@@ -697,6 +747,9 @@ class He2MidiApp(ctk.CTk):
             width=60,
             height=28,
             corner_radius=4,
+            fg_color=_ENTRY_FG,
+            border_color=_ENTRY_BORDER,
+            text_color=_ENTRY_TEXT,
             font=ctk.CTkFont(size=12),
         )
         self.cc_entry.grid(row=0, column=3, sticky="w", padx=(0, 12))
@@ -739,6 +792,7 @@ class He2MidiApp(ctk.CTk):
             from_=0,
             to=30,
             number_of_steps=30,
+            fg_color=_METER_TRACK,
             progress_color=_ACCENT,
             button_color=_ACCENT,
             button_hover_color=_ACCENT_HOVER,
@@ -757,6 +811,7 @@ class He2MidiApp(ctk.CTk):
             from_=0,
             to=20,
             number_of_steps=20,
+            fg_color=_METER_TRACK,
             progress_color=_ACCENT,
             button_color=_ACCENT,
             button_hover_color=_ACCENT_HOVER,
@@ -776,7 +831,10 @@ class He2MidiApp(ctk.CTk):
             toggles,
             text="Invert",
             variable=self.invert_var,
+            fg_color=_SWITCH_TRACK,
             progress_color=_ACCENT,
+            button_color=_SWITCH_KNOB,
+            button_hover_color=_SWITCH_KNOB_HOVER,
             command=self._on_invert_toggle,
             font=ctk.CTkFont(size=12),
         )
@@ -787,7 +845,10 @@ class He2MidiApp(ctk.CTk):
             toggles,
             text="Auto-Gate CC",
             variable=self.gate_var,
+            fg_color=_SWITCH_TRACK,
             progress_color=_ACCENT,
+            button_color=_SWITCH_KNOB,
+            button_hover_color=_SWITCH_KNOB_HOVER,
             command=self._on_gate_toggle,
             font=ctk.CTkFont(size=12),
         )
@@ -805,6 +866,9 @@ class He2MidiApp(ctk.CTk):
             width=54,
             height=26,
             corner_radius=4,
+            fg_color=_ENTRY_FG,
+            border_color=_ENTRY_BORDER,
+            text_color=_ENTRY_TEXT,
             font=ctk.CTkFont(size=12),
         )
         self.gate_cc_entry.pack(side="left")
@@ -818,7 +882,7 @@ class He2MidiApp(ctk.CTk):
 
         self.status_label = ctk.CTkLabel(
             footer,
-            text="Ready",
+            text="",
             font=ctk.CTkFont(size=11),
             text_color=_TEXT_MUTED,
             anchor="w",
@@ -836,7 +900,7 @@ class He2MidiApp(ctk.CTk):
             border_width=1,
             border_color=_BORDER_CARD,
             text_color=_TEXT_MUTED,
-            hover_color=("gray88", "#23262F"),
+            hover_color=_BTN_OUTLINE_HOVER,
             command=self._on_reset_defaults,
         ).grid(row=0, column=1, sticky="e")
 
@@ -853,14 +917,15 @@ class He2MidiApp(ctk.CTk):
 
     # ------------------------------------------------------------ Hardware Init
     def _init_hardware(self) -> None:
-        self._refresh_midi_ports()
+        self._refresh_midi_ports(announce_connected=False)
 
         connected = self.engine.connect_input()
         binding = self.cfg.active_binding
         self._update_input_bar_and_banner()
 
         if connected and binding.source.key_id:
-            self._set_status("Connected and running.")
+            if self.engine.midi.is_open:
+                self._set_status("")
         elif connected and not binding.source.key_id:
             self._set_status("Device ready — click Bind Key and press your Hall Effect switch.")
         elif not self._config_existed or not binding.source.key_id:
@@ -870,7 +935,7 @@ class He2MidiApp(ctk.CTk):
 
         self.engine.start()
 
-    def _refresh_midi_ports(self) -> None:
+    def _refresh_midi_ports(self, *, announce_connected: bool = True) -> None:
         ports = self.engine.midi.list_ports()
         names = [port.name for port in ports]
         has_virtual = self.engine.midi.supports_virtual_port or any(
@@ -887,7 +952,8 @@ class He2MidiApp(ctk.CTk):
             display_names = names if active_name in names else [active_name, *names]
             self.midi_port_menu.configure(values=display_names or ["No MIDI ports"])
             self.midi_port_var.set(active_name)
-            self._set_status(f"MIDI connected: {active_name}")
+            if announce_connected:
+                self._set_status(f"MIDI connected: {active_name}")
             return
 
         if not names:
@@ -1360,6 +1426,6 @@ class He2MidiApp(ctk.CTk):
         self.destroy()
 
 
-def run_gui(reset_config: bool = False) -> None:
-    app = He2MidiApp(reset_config=reset_config)
+def run_gui(reset_config: bool = False, no_wooting_sdk: bool = False) -> None:
+    app = He2MidiApp(reset_config=reset_config, no_wooting_sdk=no_wooting_sdk)
     app.mainloop()

@@ -20,6 +20,7 @@ from .base import (
 )
 from .gamepad_win import GamepadWinBackend
 from .hid_backend import HidBackend
+from .wooting_sdk import WootingSdkBackend
 
 
 class DeviceManager:
@@ -79,8 +80,13 @@ class DeviceManager:
                 continue
 
             for desc in entries:
-                # Tier 2 (optional Wooting SDK) deduplication against Tier 1 Direct HID
-                if backend.tier == 1 and desc.vendor_id and desc.product_id:
+                # Tier 2 (optional Wooting SDK) deduplication against Tier 1 Direct HID adapters
+                if (
+                    backend.tier == 1
+                    and desc.protocol_id != "diagnostic"
+                    and desc.vendor_id
+                    and desc.product_id
+                ):
                     tier1_vid_pids.add((desc.vendor_id, desc.product_id))
                 elif (
                     backend.tier == 2
@@ -130,6 +136,9 @@ class DeviceManager:
     def get_backend_tier(self, backend_name: str) -> int:
         backend = self._backend_by_name.get(backend_name)
         return backend.tier if backend is not None else 0
+
+    def get_backend(self, backend_name: str) -> AnalogInputBackend | None:
+        return self._backend_by_name.get(backend_name)
 
     def open_device(
         self,
@@ -209,6 +218,13 @@ class DeviceManager:
                 session.stop()
             except Exception:
                 pass
+        for backend in self._backends:
+            close_fn = getattr(backend, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def set_watched_keys(self, watched_by_device: dict[str, set[str] | None] | None) -> None:
         """Apply per-device watched key sets (pass None to watch all keys on every open device)."""
@@ -342,6 +358,8 @@ def create_default_device_manager(
     backends: list[AnalogInputBackend] = []
     if cfg.enable_direct_hid:
         backends.append(HidBackend(clock=clock))
+    if cfg.enable_wooting_sdk:
+        backends.append(WootingSdkBackend(clock=clock))
     if cfg.enable_gamepad_fallback and sys.platform == "win32":
         backends.append(GamepadWinBackend(clock=clock))
     return DeviceManager(backends=backends, clock=clock)

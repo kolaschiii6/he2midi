@@ -5,13 +5,15 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
 from he2midi import __version__
 from he2midi.cli import (
-    _format_meter_line,
+    _format_meter_lines,
     _parse_args,
+    _render_hud,
     run_capture_command,
     run_devices_command,
     run_diagnose_command,
@@ -85,7 +87,12 @@ class TestHeadlessFormattingAndBanners(unittest.TestCase):
     def test_travel_readout_shows_microns_only_for_um_unit(self) -> None:
         self.assertEqual(format_travel_readout(0.5, 1975.0, "um"), "50% (1975 µm)")
         self.assertEqual(format_travel_readout(0.5, 1975.0, "um", ascii_only=True), "50% (1975 um)")
+        self.assertEqual(format_travel_readout(0.0, 0.0, "um", ascii_only=True, fixed_width=True), "  0% (   0 um)")
+        self.assertEqual(format_travel_readout(0.5, 1975.0, "um", ascii_only=True, fixed_width=True), " 50% (1975 um)")
+        self.assertEqual(format_travel_readout(1.0, 4000.0, "um", ascii_only=True, fixed_width=True), "100% (4000 um)")
         self.assertEqual(format_travel_readout(0.5, 512.0, "u10"), "50%")
+        self.assertEqual(format_travel_readout(0.0, 0.0, "u10", ascii_only=True, fixed_width=True), "  0%")
+        self.assertEqual(format_travel_readout(1.0, 1023.0, "u10", ascii_only=True, fixed_width=True), "100%")
         self.assertEqual(format_travel_readout(1.0, 1.0, "norm"), "100%")
         self.assertEqual(format_travel_readout(0.25, 0.25, "axis"), "25%")
         self.assertEqual(format_travel_readout(1.4, 9999.0, "norm"), "100%")
@@ -141,7 +148,7 @@ class TestHeadlessFormattingAndBanners(unittest.TestCase):
             "SayoDevice O3C · Sayo Key 1 (cal 200–3400 µm)",
         )
 
-    def test_cli_meter_line_unit_aware_and_width_bounded(self) -> None:
+    def test_cli_two_bar_meter_unit_aware_curve_separated_and_jitter_free(self) -> None:
         cfg_wooting = AppConfig(
             bindings=[
                 BindingConfig(
@@ -153,43 +160,91 @@ class TestHeadlessFormattingAndBanners(unittest.TestCase):
                         key_label="Left Ctrl",
                         raw_unit="u10",
                     ),
+                    dsp=DspConfig(curve="exp"),
                     midi=MidiTargetConfig(channel=1, cc_number=11),
                 )
             ]
         )
+        # 50% real physical travel, but exp curve outputs CC 32 (~25%)
         snap_wooting = EngineSnapshot(
             raw_value=512.0,
             raw_unit="u10",
             normalized_travel=0.5,
-            cc_value=64,
+            cc_value=32,
             input_connected=True,
             input_backend="wooting_v2",
             device_name="Wooting 60HE+",
             key_label="Left Ctrl",
         )
-        line = _format_meter_line(snap_wooting, cfg_wooting, max_width=100)
-        self.assertIn("Wooting 60HE+ | Left Ctrl", line)
-        self.assertIn("50%", line)
-        self.assertNotIn("um", line)
-        self.assertLessEqual(len(line), 100)
+        lines = _format_meter_lines(snap_wooting, cfg_wooting, max_width=100)
+        self.assertEqual(len(lines), 3)
+        header, travel_line, cc_line = lines
+        self.assertIn("Wooting 60HE+ | Left Ctrl", header)
+        self.assertIn("(exp)", header)
+        self.assertIn("50%", travel_line)
+        self.assertNotIn("um", travel_line)
+        self.assertIn("MIDI CC #11 (Ch 1)", cc_line)
+        self.assertIn(" 32", cc_line)
+        for ln in lines:
+            self.assertLessEqual(len(ln), 100)
 
-        # SayoDevice with raw_unit="um" displays microns
-        snap_sayo = EngineSnapshot(
-            raw_value=1975.0,
-            raw_unit="um",
-            normalized_travel=0.5,
-            cc_value=64,
-            input_connected=True,
-            input_backend="sayo_v2",
-            device_name="SayoDevice O3C",
-            key_label="Sayo Key 1",
-        )
-        line_sayo = _format_meter_line(snap_sayo, cfg_wooting, max_width=100)
-        self.assertIn("50% (1975 um)", line_sayo)
+        # Two-bar separation: Travel bar reflects real 50% depth while CC bar reflects curved 32/127 (~25%)
+        trv_bar = travel_line[travel_line.index("[") + 1 : travel_line.index("]")]
+        cc_bar = cc_line[cc_line.index("[") + 1 : cc_line.index("]")]
+        self.assertEqual(len(trv_bar), len(cc_bar))
+        self.assertEqual(travel_line.index("["), cc_line.index("["))
+        self.assertEqual(trv_bar.count("#"), 15)  # 50% of 30
+        self.assertEqual(cc_bar.count("#"), 8)    # round(32/127 * 30)
 
-        # Narrow width clamps cleanly
-        narrow = _format_meter_line(snap_wooting, cfg_wooting, max_width=45)
-        self.assertLessEqual(len(narrow), 45)
+        # SayoDevice with raw_unit="um": changing um digits (0 -> 45 -> 450 -> 1975 -> 4000) never moves the bars
+        bar_positions: list[tuple[int, int, int, int]] = []
+        for norm, raw_um, cc_val in [
+            (0.0, 0.0, 0),
+            (0.01, 45.0, 1),
+            (0.11, 450.0, 10),
+            (0.50, 1975.0, 32),
+            (1.0, 4000.0, 127),
+        ]:
+            snap_sayo = EngineSnapshot(
+                raw_value=raw_um,
+                raw_unit="um",
+                normalized_travel=norm,
+                cc_value=cc_val,
+                input_connected=True,
+                input_backend="sayo_v2",
+                device_name="SayoDevice O3C",
+                key_label="Sayo Key 1",
+            )
+            sayo_lines = _format_meter_lines(snap_sayo, cfg_wooting, max_width=100)
+            self.assertEqual(len(sayo_lines), 3)
+            t_ln, c_ln = sayo_lines[1], sayo_lines[2]
+            bar_positions.append((t_ln.index("["), t_ln.index("]"), c_ln.index("["), c_ln.index("]")))
+            if raw_um == 1975.0:
+                self.assertIn(" 50% (1975 um)", t_ln)
+        self.assertEqual(len(set(bar_positions)), 1)
+
+        # Narrow widths clamp cleanly across all 3 lines
+        for width in (45, 30):
+            narrow_lines = _format_meter_lines(snap_wooting, cfg_wooting, max_width=width)
+            self.assertEqual(len(narrow_lines), 3)
+            for ln in narrow_lines:
+                self.assertLessEqual(len(ln), width)
+
+    def test_cli_render_hud_moves_cursor_up_by_meter_line_count(self) -> None:
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        try:
+            sys.stdout = buf
+            _render_hud(["H", "T", "C"], "ready", 80, initialized=False)
+            first = buf.getvalue()
+            self.assertNotIn("\x1b[3A", first)
+            buf.seek(0)
+            buf.truncate(0)
+            _render_hud(["H", "T", "C"], "ok", 80, initialized=True)
+            redraw = buf.getvalue()
+            self.assertIn("\r\x1b[3A", redraw)
+        finally:
+            sys.stdout = orig_stdout
 
     def test_diagnostic_banners_for_all_actionable_statuses(self) -> None:
         self.assertIsNone(build_diagnostic_banner(DeviceStatus.READY, ""))

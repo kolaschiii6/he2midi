@@ -25,10 +25,24 @@ from .keycodes import (
     hid_key_id,
 )
 from .manager import DeviceManager, create_default_device_manager
+from .wooting_sdk import (
+    CtypesWootingSdkClient,
+    FakeWootingSdkClient,
+    WootingSdkBackend,
+    WootingSdkClient,
+    WootingSdkDeviceInfo,
+    WootingSdkError,
+    WootingSdkSession,
+    default_sdk_search_paths,
+    find_host_sdk_library,
+    is_64bit_process,
+    is_compatible_binary,
+)
 
 __all__ = [
     "AnalogInputBackend",
     "AnalogSample",
+    "CtypesWootingSdkClient",
     "DeviceBackendError",
     "DeviceBusyError",
     "DeviceManager",
@@ -36,6 +50,7 @@ __all__ = [
     "DeviceStatus",
     "FakeHidHandle",
     "FakeHidTransport",
+    "FakeWootingSdkClient",
     "GamepadDeviceSession",
     "GamepadPoller",
     "GamepadWinBackend",
@@ -53,11 +68,20 @@ __all__ = [
     "SampleCallback",
     "StatusCallback",
     "TransportMode",
+    "WootingSdkBackend",
+    "WootingSdkClient",
+    "WootingSdkDeviceInfo",
+    "WootingSdkError",
+    "WootingSdkSession",
     "analogsense_scancode_to_key_id",
     "build_diagnostic_descriptor",
     "create_default_device_manager",
+    "default_sdk_search_paths",
+    "find_host_sdk_library",
     "format_hid_usage_label",
     "format_key_label",
     "hid_key_id",
+    "is_64bit_process",
+    "is_compatible_binary",
     "lookup_hardware",
 ]
