@@ -105,3 +105,12 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+---
+
+## Application Icon Artwork (`assets/icon.ico`)
+
+- **Character:** Lyrica Prismriver depicted on the application icon
+- **Rights Holder:** ZUN / Team Shanghai Alice
+
+Special thanks to **ZUN** and **Team Shanghai Alice** for their generous, fan-friendly Touhou Project IP guidelines, which make it possible for community and open-source projects like `he2midi` to feature Touhou-inspired artwork!
