@@ -44,8 +44,15 @@ class PedalDSP:
         self._initialized = False
         self._last_cc_int = -1
         self._last_sent_cc_ts = None
+        self._gate_active = False
+        self._last_above_gate_ts = 0.0
         self._latch_pressing = False
         self._latch_armed = True
+
+    def reset_smoothing(self) -> None:
+        """Reset transient EMA/spike-filter state on sleep/resume without dropping CC tracking."""
+        self._spike_buf.clear()
+        self._initialized = False
 
     def process(self, raw_norm: float, dt: float, now: float) -> DspOutput:
         """Process a normalized 0.0-1.0 input sample and return MIDI CC + optional Gate CC."""
