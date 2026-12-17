@@ -96,7 +96,40 @@ class DeviceManager:
                     if desc.device_id not in self._sessions:
                         self._statuses[desc.device_id] = (desc.status, desc.status_message)
 
+        discovered_ids = {d.device_id for d in discovered}
+        with self._lock:
+            stale_ids = [
+                did
+                for did in self._descriptors
+                if did not in discovered_ids and did not in self._sessions
+            ]
+            for did in stale_ids:
+                self._descriptors.pop(did, None)
+                self._statuses.pop(did, None)
+
         return discovered
+
+    def reset_unhealthy_sessions(self) -> None:
+        """Close any sessions currently stuck in BUSY_IN_USE, ERROR, or DISCONNECTED so reconnect reopens cleanly."""
+        to_close: list[DeviceSession] = []
+        with self._lock:
+            for did in list(self._sessions.keys()):
+                st, _ = self._statuses.get(did, (DeviceStatus.READY, ""))
+                sess = self._sessions[did]
+                if (
+                    not getattr(sess, "is_running", True)
+                    or st in (DeviceStatus.BUSY_IN_USE, DeviceStatus.ERROR, DeviceStatus.DISCONNECTED)
+                ):
+                    to_close.append(self._sessions.pop(did))
+        for session in to_close:
+            try:
+                session.stop()
+            except Exception:
+                pass
+
+    def get_backend_tier(self, backend_name: str) -> int:
+        backend = self._backend_by_name.get(backend_name)
+        return backend.tier if backend is not None else 0
 
     def open_device(
         self,

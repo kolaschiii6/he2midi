@@ -11,6 +11,7 @@ import time
 from typing import Callable, Iterator
 
 from .config import AppConfig, BindingConfig
+from .diagnostics import DiagnosticBanner, infer_backend_tier, select_primary_diagnostic
 from .dsp import PedalDSP
 from .inputs.base import (
     AnalogSample,
@@ -23,6 +24,9 @@ from .inputs.manager import DeviceManager, create_default_device_manager
 from .midi import MidiOutputBackend, create_midi_backend
 
 _RESUME_DT_THRESHOLD_SEC = 1.0
+SMART_BIND_AUTO_LOCK_DELTA = 0.35
+_HOTPLUG_POLL_INTERVAL_SEC = 2.0
+_HOTPLUG_DEBOUNCE_SEC = 0.25
 
 
 @contextmanager
@@ -77,9 +81,13 @@ class EngineSnapshot:
     midi_port_name: str = ""
     input_connected: bool = False
     input_backend: str = ""
+    input_tier: int = 0
+    transport_mode: str = ""
     device_id: str = ""
     device_name: str = ""
     protocol_id: str = ""
+    vendor_id: int = 0
+    product_id: int = 0
     key_label: str = ""
     device_status: DeviceStatus = DeviceStatus.DISCONNECTED
     status_message: str = "Initializing..."
@@ -213,6 +221,10 @@ class MidiEngine:
         self._stop_event = threading.Event()
         self._learn_mute_until: float = 0.0
         self._last_tick_ts: float | None = None
+        self._reconnect_requested: bool = False
+        self._reconnect_earliest_ts: float = 0.0
+        self._resume_requested: bool = False
+        self._last_hotplug_check_ts: float = 0.0
 
         active = config.active_binding
         self._get_dsp(active)
@@ -264,6 +276,33 @@ class MidiEngine:
             self.snapshot.status_message = str(exc)
             return False
 
+    def _apply_descriptor_to_snapshot(
+        self,
+        desc: InputDeviceDescriptor,
+        binding: BindingConfig,
+        *,
+        status_override: DeviceStatus | None = None,
+        message_override: str | None = None,
+    ) -> None:
+        st = status_override if status_override is not None else desc.status
+        msg = message_override if message_override is not None else desc.status_message
+        self.snapshot.input_connected = st in (DeviceStatus.READY, DeviceStatus.POLLING_STOCK_WARNING)
+        self.snapshot.input_backend = desc.protocol_id or desc.backend
+        self.snapshot.input_tier = infer_backend_tier(
+            desc.backend,
+            explicit_tier=self.device_manager.get_backend_tier(desc.backend),
+        )
+        self.snapshot.transport_mode = desc.transport_mode.value
+        self.snapshot.device_id = desc.device_id
+        self.snapshot.device_name = desc.product_name
+        self.snapshot.protocol_id = desc.protocol_id
+        self.snapshot.vendor_id = desc.vendor_id
+        self.snapshot.product_id = desc.product_id
+        self.snapshot.raw_unit = desc.raw_unit or binding.source.raw_unit
+        self.snapshot.key_label = binding.source.key_label or format_key_label(binding.source.key_id)
+        self.snapshot.device_status = st
+        self.snapshot.status_message = msg or f"Connected: {desc.product_name}"
+
     def connect_input(self, start_threads: bool = True) -> bool:
         """Discover and open all ready input devices across tiers, syncing watched keys."""
         opened = self.device_manager.open_all_ready(start_thread=start_threads)
@@ -274,17 +313,13 @@ class MidiEngine:
 
         if matched_desc is not None:
             self._resolved_device_by_binding[active_binding.id] = matched_desc.device_id
-            self.snapshot.input_connected = True
-            self.snapshot.input_backend = matched_desc.protocol_id or matched_desc.backend
-            self.snapshot.device_id = matched_desc.device_id
-            self.snapshot.device_name = matched_desc.product_name
-            self.snapshot.protocol_id = matched_desc.protocol_id
-            self.snapshot.raw_unit = matched_desc.raw_unit or active_binding.source.raw_unit
-            self.snapshot.key_label = (
-                active_binding.source.key_label or format_key_label(active_binding.source.key_id)
+            st, msg = self.device_manager.get_device_status(matched_desc.device_id)
+            self._apply_descriptor_to_snapshot(
+                matched_desc,
+                active_binding,
+                status_override=st,
+                message_override=msg or matched_desc.status_message,
             )
-            self.snapshot.device_status = matched_desc.status
-            self.snapshot.status_message = matched_desc.status_message or f"Connected: {matched_desc.product_name}"
             return True
 
         # Surface the most informative diagnostic status if no ready device opened
@@ -297,14 +332,113 @@ class MidiEngine:
                 DeviceStatus.PERMISSION_DENIED,
                 DeviceStatus.UNSUPPORTED_HARDWARE,
             ):
+                desc = self.device_manager.get_descriptor(did)
                 self.snapshot.device_id = did
                 self.snapshot.device_status = st
                 self.snapshot.status_message = msg or st.value
+                if desc is not None:
+                    self.snapshot.device_name = desc.product_name
+                    self.snapshot.protocol_id = desc.protocol_id
+                    self.snapshot.input_backend = desc.protocol_id or desc.backend
+                    self.snapshot.input_tier = infer_backend_tier(
+                        desc.backend,
+                        explicit_tier=self.device_manager.get_backend_tier(desc.backend),
+                    )
+                    self.snapshot.transport_mode = desc.transport_mode.value
+                    self.snapshot.vendor_id = desc.vendor_id
+                    self.snapshot.product_id = desc.product_id
                 return False
 
         self.snapshot.device_status = DeviceStatus.DISCONNECTED
         self.snapshot.status_message = "No supported Hall Effect or Gamepad input devices found."
         return False
+
+    def reconnect_inputs(
+        self,
+        start_threads: bool = True,
+        *,
+        force_reset_unhealthy: bool = False,
+    ) -> bool:
+        """Re-scan and reconnect input devices cleanly (used by hotplug, resume, and Reconnect UI)."""
+        if force_reset_unhealthy:
+            self.device_manager.reset_unhealthy_sessions()
+        return self.connect_input(start_threads=start_threads)
+
+    def notify_device_change(self, debounce_sec: float = _HOTPLUG_DEBOUNCE_SEC) -> None:
+        """Signal that OS USB/HID devices changed (safe to call from Win32 WndProc or GUI thread)."""
+        with self._state_lock:
+            self._reconnect_requested = True
+            self._reconnect_earliest_ts = self._clock() + max(0.0, float(debounce_sec))
+
+    def notify_power_resume(self) -> None:
+        """Signal that the host resumed from sleep/standby (resets EMA and triggers handle probe/reconnect)."""
+        with self._state_lock:
+            self._resume_requested = True
+            self._reconnect_requested = True
+            self._reconnect_earliest_ts = self._clock()
+
+    def process_pending_hotplug(
+        self,
+        now: float | None = None,
+        *,
+        start_threads: bool = True,
+        allow_periodic: bool = False,
+    ) -> bool:
+        """Execute pending hotplug/resume recovery if due. Returns True if a reconnect attempt ran."""
+        if self._learn_capture is not None:
+            return False
+
+        ts = self._clock() if now is None else float(now)
+        do_resume = False
+        do_reconnect = False
+
+        with self._state_lock:
+            if self._resume_requested:
+                do_resume = True
+                self._resume_requested = False
+            if self._reconnect_requested and ts >= self._reconnect_earliest_ts:
+                do_reconnect = True
+                self._reconnect_requested = False
+
+        if do_resume:
+            self.snapshot.resume_recovery_count += 1
+            for dsp in self._dsp_map.values():
+                dsp.reset_smoothing()
+            self._last_hotplug_check_ts = ts
+            self.reconnect_inputs(start_threads=start_threads, force_reset_unhealthy=True)
+            return True
+
+        if do_reconnect:
+            self._last_hotplug_check_ts = ts
+            self.reconnect_inputs(start_threads=start_threads, force_reset_unhealthy=True)
+            return True
+
+        if (
+            allow_periodic
+            and not self.snapshot.input_connected
+            and (ts - self._last_hotplug_check_ts) >= _HOTPLUG_POLL_INTERVAL_SEC
+        ):
+            self._last_hotplug_check_ts = ts
+            self.reconnect_inputs(start_threads=start_threads, force_reset_unhealthy=False)
+            return True
+
+        return False
+
+    def get_diagnostic_banner(self, platform: str | None = None) -> DiagnosticBanner | None:
+        """Return the highest-priority actionable diagnostic banner for current devices."""
+        active = self.config.active_binding
+        active_did = (
+            self.snapshot.device_id
+            or active.source.device_id
+            or self._resolved_device_by_binding.get(active.id, "")
+        )
+        return select_primary_diagnostic(
+            self.device_manager.get_descriptors(),
+            self.device_manager.get_all_statuses(),
+            active_device_id=active_did,
+            active_connected=self.snapshot.input_connected,
+            platform=platform,
+        )
 
     def _find_descriptor_for_binding(
         self,
@@ -402,6 +536,18 @@ class MidiEngine:
         capture = self._learn_capture
         return capture is not None and capture.locked_key is not None
 
+    def get_learn_preview(self) -> tuple[str, str, float] | None:
+        """Return (device_name, key_label, peak_delta) for the strongest candidate during LEARN_CAPTURE."""
+        capture = self._learn_capture
+        if capture is None:
+            return None
+        best = capture.best_candidate()
+        if best is None or best.peak_delta < 0.02:
+            return None
+        desc = self.device_manager.get_descriptor(best.device_id)
+        dev_name = desc.product_name if desc is not None else ""
+        return (dev_name, format_key_label(best.key_id), best.peak_delta)
+
     def cancel_learn_capture(self) -> None:
         self._learn_capture = None
         self._sync_watched_keys()
@@ -410,6 +556,8 @@ class MidiEngine:
         self,
         min_delta: float = 0.05,
         target_binding: BindingConfig | None = None,
+        *,
+        force_custom_range: bool | None = None,
     ) -> tuple[bool, str]:
         """Finalize LEARN_CAPTURE, binding the strongest normalized switch movement."""
         capture = self._learn_capture
@@ -440,30 +588,70 @@ class MidiEngine:
             binding.source.vendor_id = desc.vendor_id or None
             binding.source.product_id = desc.product_id or None
             binding.source.device_name = desc.product_name
-            binding.source.use_custom_range = not desc.is_precalibrated
+            default_custom = not desc.is_precalibrated
         else:
-            binding.source.use_custom_range = best.max_raw > best.min_raw
+            default_custom = best.max_raw > best.min_raw
+
+        if force_custom_range is None:
+            binding.source.use_custom_range = default_custom
+        else:
+            binding.source.use_custom_range = bool(force_custom_range) and (best.max_raw > best.min_raw)
 
         self._resolved_device_by_binding[binding.id] = best.device_id
         self._get_dsp(binding).reset()
         self._sync_watched_keys()
 
         if binding.id == self.config.active_binding.id and desc is not None:
-            self.snapshot.input_connected = True
-            self.snapshot.input_backend = desc.protocol_id or desc.backend
-            self.snapshot.device_id = desc.device_id
-            self.snapshot.device_name = desc.product_name
-            self.snapshot.protocol_id = desc.protocol_id
-            self.snapshot.raw_unit = binding.source.raw_unit
-            self.snapshot.key_label = label
-            self.snapshot.device_status = desc.status
+            st, st_msg = self.device_manager.get_device_status(desc.device_id)
+            self._apply_descriptor_to_snapshot(
+                desc,
+                binding,
+                status_override=st,
+                message_override=st_msg or desc.status_message,
+            )
 
-        if binding.source.raw_unit == "um":
-            msg = f"Bound {label} ({best.min_raw:.0f} → {best.max_raw:.0f} µm)"
+        dev_prefix = f"{desc.product_name} · " if desc is not None else ""
+        if binding.source.use_custom_range:
+            if binding.source.raw_unit == "um":
+                msg = f"Calibrated {dev_prefix}{label} ({best.min_raw:.0f} → {best.max_raw:.0f} µm)"
+            else:
+                msg = f"Calibrated {dev_prefix}{label} ({best.min_raw:.2f} → {best.max_raw:.2f})"
+        elif binding.source.raw_unit == "um" and capture.auto_lock_delta is None:
+            msg = f"Bound {dev_prefix}{label} ({best.min_raw:.0f} → {best.max_raw:.0f} µm)"
         else:
-            dev_prefix = f"{desc.product_name} · " if desc is not None else ""
             msg = f"Bound {dev_prefix}{label}"
         return True, msg
+
+    def bind_key(
+        self,
+        duration_sec: float = 10.0,
+        auto_lock_delta: float = SMART_BIND_AUTO_LOCK_DELTA,
+    ) -> tuple[bool, str]:
+        """Smart Bind: locks immediately as soon as any analog switch moves by >= auto_lock_delta."""
+        if not self.begin_learn_capture(auto_lock_delta=auto_lock_delta):
+            return False, "No Hall Effect HID or Gamepad devices detected."
+
+        deadline = self._clock() + max(0.05, float(duration_sec))
+        while self._clock() < deadline:
+            if self.is_learn_locked():
+                break
+            time.sleep(0.005)
+
+        return self.finish_learn_capture(min_delta=0.05, force_custom_range=None)
+
+    def calibrate_range(
+        self,
+        duration_sec: float = 4.0,
+    ) -> tuple[bool, str]:
+        """Optional full-travel range calibration for raw/uncalibrated axes or custom travel spans."""
+        if not self.begin_learn_capture(auto_lock_delta=None):
+            return False, "No Hall Effect HID or Gamepad devices detected."
+
+        deadline = self._clock() + max(0.05, float(duration_sec))
+        while self._clock() < deadline:
+            time.sleep(0.005)
+
+        return self.finish_learn_capture(min_delta=0.05, force_custom_range=True)
 
     def detect_and_calibrate(
         self,
@@ -658,8 +846,15 @@ class MidiEngine:
                 self.snapshot.device_status = dev_status
                 if desc is not None:
                     self.snapshot.input_backend = desc.protocol_id or desc.backend
+                    self.snapshot.input_tier = infer_backend_tier(
+                        desc.backend,
+                        explicit_tier=self.device_manager.get_backend_tier(desc.backend),
+                    )
+                    self.snapshot.transport_mode = desc.transport_mode.value
                     self.snapshot.device_name = desc.product_name
                     self.snapshot.protocol_id = desc.protocol_id
+                    self.snapshot.vendor_id = desc.vendor_id
+                    self.snapshot.product_id = desc.product_id
 
             if self.midi.is_open:
                 if out.cc_changed:
@@ -675,6 +870,7 @@ class MidiEngine:
         with _windows_high_res_timer(1):
             while not self._stop_event.is_set():
                 now = self._clock()
+                self.process_pending_hotplug(now, start_threads=True, allow_periodic=True)
                 self.tick(now)
 
                 elapsed = self._clock() - now
