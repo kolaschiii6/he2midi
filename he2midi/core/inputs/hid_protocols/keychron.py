@@ -17,8 +17,15 @@ from dataclasses import dataclass
 from ..base import AnalogSample, DeviceStatus, InputDeviceDescriptor, TransportMode
 from ..hardware_db import KEYCHRON_CUSTOM_FW_URL
 from ..hid_transport import HidDeviceInfo, HidHandle
-from ..keycodes import analogsense_scancode_to_key_id
-from .base import HidProtocolAdapter, build_stable_hid_device_id
+from ..keycodes import SC, analogsense_scancode_to_key_id
+from .base import (
+    DEFAULT_POLL_TIMEOUT_MS,
+    HidProtocolAdapter,
+    PollResult,
+    build_stable_hid_device_id,
+    drain_stale_input,
+    emit_released_samples,
+)
 
 KEYCHRON_VID = 0x3434
 LEMOKEY_VID = 0x362D
@@ -33,6 +40,7 @@ ANALOGSENSE_CUSTOM_FW_MARKER = 0x45
 
 KEYCHRON_NOISE_FLOOR = 5
 KEYCHRON_MAX_TRAVEL = 235.0
+KEYCHRON_HANDSHAKE_TIMEOUT_MS = 50
 _FULL_REPORT_CHUNK_SIZE = 30
 _FULL_REPORT_CHUNKS = 4
 _STOCK_SCAN_BATCH_SIZE = 8
@@ -41,31 +49,6 @@ _STOCK_WARNING_MESSAGE = (
     "Keychron/Lemokey stock firmware uses polled analog mode. "
     f"For lowest latency, consider flashing AnalogSense custom firmware ({KEYCHRON_CUSTOM_FW_URL})."
 )
-
-# Short scancode aliases for readable matrix layout definitions
-_NONE = 0x00
-_ESC = 0x29
-_F1, _F2, _F3, _F4, _F5, _F6 = 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F
-_F7, _F8, _F9, _F10, _F11, _F12 = 0x40, 0x41, 0x42, 0x43, 0x44, 0x45
-_PRTSCR, _INS, _HOME, _PGUP, _DEL, _END, _PGDN = 0x46, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E
-_GRV = 0x35
-_1, _2, _3, _4, _5, _6, _7, _8, _9, _0 = 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27
-_MINS, _EQL, _BSPC, _TAB = 0x2D, 0x2E, 0x2A, 0x2B
-_Q, _W, _E, _R, _T, _Y, _U, _I, _O, _P = 0x14, 0x1A, 0x08, 0x15, 0x17, 0x1C, 0x18, 0x0C, 0x12, 0x13
-_LBRC, _RBRC, _BSLS, _NUHS = 0x2F, 0x30, 0x31, 0x32
-_CAPS = 0x39
-_A, _S, _D, _F, _G, _H, _J, _K, _L = 0x04, 0x16, 0x07, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F
-_SCLN, _QUOT, _ENT = 0x33, 0x34, 0x28
-_LSFT, _NUBS = 0xE1, 0x64
-_Z, _X, _C, _V, _B, _N, _M = 0x1D, 0x1B, 0x06, 0x19, 0x05, 0x11, 0x10
-_COMM, _DOT, _SLSH, _RSFT = 0x36, 0x37, 0x38, 0xE5
-_LCTL, _LGUI, _LALT, _SPC, _RALT, _RGUI, _RCTL = 0xE0, 0xE3, 0xE2, 0x2C, 0xE6, 0xE7, 0xE4
-_UP, _DOWN, _LEFT, _RIGHT = 0x52, 0x51, 0x50, 0x4F
-_NLCK, _PSLS, _PAST, _PMNS, _PPLS, _PENT = 0x53, 0x54, 0x55, 0x56, 0x57, 0x58
-_P1, _P2, _P3, _P4, _P5, _P6, _P7, _P8, _P9, _P0, _PDOT = (
-    0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F, 0x60, 0x61, 0x62, 0x63
-)
-_OEM1, _OEM2, _OEM3, _FN = 0x403, 0x404, 0x405, 0x409
 
 
 @dataclass(frozen=True)
@@ -79,42 +62,49 @@ class KeychronLayout:
         return self.rows * self.cols
 
 
+def _layout_overrides(
+    base: KeychronLayout,
+    overrides: dict[tuple[int, int], int],
+) -> KeychronLayout:
+    cells = list(base.cells)
+    for (row, col), sc in overrides.items():
+        cells[row * base.cols + col] = sc
+    return KeychronLayout(rows=base.rows, cols=base.cols, cells=tuple(cells))
+
+
+# NOTE: Enter at (2, 13) vs ISO Hash at (3, 12) wiring is extrapolated from ANSI
+# and still requires physical-hardware verification on Keychron/Lemokey ISO HE boards.
+_ISO_75_OVERRIDES: dict[tuple[int, int], int] = {
+    (2, 13): SC.ENT,
+    (3, 12): SC.NUHS,
+    (4, 1): SC.NUBS,
+}
+
 LAYOUT_KEYCHRON_Q1_HE_ANSI = KeychronLayout(
     rows=6,
     cols=15,
     cells=(
-        _ESC,  _F1,   _F2,   _F3,   _F4,   _F5,   _F6,   _F7,   _F8,   _F9,   _F10,  _F11,  _F12,  _DEL,  _NONE,
-        _GRV,  _1,    _2,    _3,    _4,    _5,    _6,    _7,    _8,    _9,    _0,    _MINS, _EQL,  _BSPC, _PGUP,
-        _TAB,  _Q,    _W,    _E,    _R,    _T,    _Y,    _U,    _I,    _O,    _P,    _LBRC, _RBRC, _BSLS, _PGDN,
-        _CAPS, _A,    _S,    _D,    _F,    _G,    _H,    _J,    _K,    _L,    _SCLN, _QUOT, _ENT,  _HOME, _NONE,
-        _LSFT, _NONE, _Z,    _X,    _C,    _V,    _B,    _N,    _M,    _COMM, _DOT,  _NONE, _SLSH, _RSFT, _UP,
-        _LCTL, _LGUI, _LALT, _NONE, _NONE, _NONE, _SPC,  _NONE, _NONE, _RGUI, _FN,   _RCTL, _LEFT, _DOWN, _RIGHT,
+        SC.ESC,  SC.F1,   SC.F2,   SC.F3,   SC.F4,   SC.F5,   SC.F6,   SC.F7,   SC.F8,   SC.F9,   SC.F10,  SC.F11,  SC.F12,  SC.DEL,  SC.NONE,
+        SC.GRV,  SC.K1,   SC.K2,   SC.K3,   SC.K4,   SC.K5,   SC.K6,   SC.K7,   SC.K8,   SC.K9,   SC.K0,   SC.MINS, SC.EQL,  SC.BSPC, SC.PGUP,
+        SC.TAB,  SC.Q,    SC.W,    SC.E,    SC.R,    SC.T,    SC.Y,    SC.U,    SC.I,    SC.O,    SC.P,    SC.LBRC, SC.RBRC, SC.BSLS, SC.PGDN,
+        SC.CAPS, SC.A,    SC.S,    SC.D,    SC.F,    SC.G,    SC.H,    SC.J,    SC.K,    SC.L,    SC.SCLN, SC.QUOT, SC.ENT,  SC.HOME, SC.NONE,
+        SC.LSFT, SC.NONE, SC.Z,    SC.X,    SC.C,    SC.V,    SC.B,    SC.N,    SC.M,    SC.COMM, SC.DOT,  SC.NONE, SC.SLSH, SC.RSFT, SC.UP,
+        SC.LCTL, SC.LGUI, SC.LALT, SC.NONE, SC.NONE, SC.NONE, SC.SPC,  SC.NONE, SC.NONE, SC.RGUI, SC.FN,   SC.RCTL, SC.LEFT, SC.DOWN, SC.RIGHT,
     ),
 )
 
-LAYOUT_KEYCHRON_Q1_HE_ISO = KeychronLayout(
-    rows=6,
-    cols=15,
-    cells=(
-        _ESC,  _F1,   _F2,   _F3,   _F4,   _F5,   _F6,   _F7,   _F8,   _F9,   _F10,  _F11,  _F12,  _DEL,  _NONE,
-        _GRV,  _1,    _2,    _3,    _4,    _5,    _6,    _7,    _8,    _9,    _0,    _MINS, _EQL,  _BSPC, _PGUP,
-        _TAB,  _Q,    _W,    _E,    _R,    _T,    _Y,    _U,    _I,    _O,    _P,    _LBRC, _RBRC, _ENT,  _PGDN,
-        _CAPS, _A,    _S,    _D,    _F,    _G,    _H,    _J,    _K,    _L,    _SCLN, _QUOT, _NUHS, _HOME, _NONE,
-        _LSFT, _NUBS, _Z,    _X,    _C,    _V,    _B,    _N,    _M,    _COMM, _DOT,  _NONE, _SLSH, _RSFT, _UP,
-        _LCTL, _LGUI, _LALT, _NONE, _NONE, _NONE, _SPC,  _NONE, _NONE, _RGUI, _FN,   _RCTL, _LEFT, _DOWN, _RIGHT,
-    ),
-)
+LAYOUT_KEYCHRON_Q1_HE_ISO = _layout_overrides(LAYOUT_KEYCHRON_Q1_HE_ANSI, _ISO_75_OVERRIDES)
 
 LAYOUT_KEYCHRON_Q3_HE = KeychronLayout(
     rows=6,
     cols=16,
     cells=(
-        _ESC,  _F1,   _F2,   _F3,   _F4,   _F5,   _F6,   _F7,   _F8,   _F9,   _F10,  _F11,  _F12,  _PRTSCR, _OEM1, _OEM2,
-        _GRV,  _1,    _2,    _3,    _4,    _5,    _6,    _7,    _8,    _9,    _0,    _MINS, _EQL,  _BSPC,   _INS,  _HOME,
-        _TAB,  _Q,    _W,    _E,    _R,    _T,    _Y,    _U,    _I,    _O,    _P,    _LBRC, _RBRC, _BSLS,   _DEL,  _END,
-        _CAPS, _A,    _S,    _D,    _F,    _G,    _H,    _J,    _K,    _L,    _SCLN, _QUOT, _NONE, _ENT,    _PGUP, _PGDN,
-        _LSFT, _NONE, _Z,    _X,    _C,    _V,    _B,    _N,    _M,    _COMM, _DOT,  _NONE, _SLSH, _RSFT,   _NONE, _UP,
-        _LCTL, _LGUI, _LALT, _NONE, _NONE, _NONE, _SPC,  _NONE, _NONE, _RALT, _RGUI, _FN,   _RCTL, _LEFT,   _DOWN, _RIGHT,
+        SC.ESC,  SC.F1,   SC.F2,   SC.F3,   SC.F4,   SC.F5,   SC.F6,   SC.F7,   SC.F8,   SC.F9,   SC.F10,  SC.F11,  SC.F12,  SC.PRTSCR, SC.OEM1, SC.OEM2,
+        SC.GRV,  SC.K1,   SC.K2,   SC.K3,   SC.K4,   SC.K5,   SC.K6,   SC.K7,   SC.K8,   SC.K9,   SC.K0,   SC.MINS, SC.EQL,  SC.BSPC,   SC.INS,  SC.HOME,
+        SC.TAB,  SC.Q,    SC.W,    SC.E,    SC.R,    SC.T,    SC.Y,    SC.U,    SC.I,    SC.O,    SC.P,    SC.LBRC, SC.RBRC, SC.BSLS,   SC.DEL,  SC.END,
+        SC.CAPS, SC.A,    SC.S,    SC.D,    SC.F,    SC.G,    SC.H,    SC.J,    SC.K,    SC.L,    SC.SCLN, SC.QUOT, SC.NONE, SC.ENT,    SC.PGUP, SC.PGDN,
+        SC.LSFT, SC.NONE, SC.Z,    SC.X,    SC.C,    SC.V,    SC.B,    SC.N,    SC.M,    SC.COMM, SC.DOT,  SC.NONE, SC.SLSH, SC.RSFT,   SC.NONE, SC.UP,
+        SC.LCTL, SC.LGUI, SC.LALT, SC.NONE, SC.NONE, SC.NONE, SC.SPC,  SC.NONE, SC.NONE, SC.RALT, SC.RGUI, SC.FN,   SC.RCTL, SC.LEFT,   SC.DOWN, SC.RIGHT,
     ),
 )
 
@@ -122,12 +112,12 @@ LAYOUT_KEYCHRON_Q5_HE = KeychronLayout(
     rows=6,
     cols=19,
     cells=(
-        _ESC,  _NONE, _F1,   _F2,   _F3,   _F4,   _F5,   _F6,   _F7,   _F8,   _F9,   _F10,  _F11,  _F12,  _DEL,   _OEM1, _OEM2, _OEM3, _NONE,
-        _GRV,  _1,    _2,    _3,    _4,    _5,    _6,    _7,    _8,    _9,    _0,    _MINS, _EQL,  _BSPC, _PGUP,  _NLCK, _PSLS, _PAST, _PMNS,
-        _TAB,  _Q,    _W,    _E,    _R,    _T,    _Y,    _U,    _I,    _O,    _P,    _LBRC, _RBRC, _BSLS, _PGDN,  _P7,   _P8,   _P9,   _PPLS,
-        _CAPS, _A,    _S,    _D,    _F,    _G,    _H,    _J,    _K,    _L,    _SCLN, _QUOT, _ENT,  _HOME, _NONE,  _P4,   _P5,   _P6,   _NONE,
-        _LSFT, _NONE, _Z,    _X,    _C,    _V,    _B,    _N,    _M,    _COMM, _DOT,  _NONE, _SLSH, _RSFT, _UP,    _P1,   _P2,   _P3,   _PENT,
-        _LCTL, _LGUI, _LALT, _NONE, _NONE, _NONE, _SPC,  _NONE, _NONE, _RGUI, _FN,   _RCTL, _LEFT, _DOWN, _RIGHT, _NONE, _P0,   _PDOT, _NONE,
+        SC.ESC,  SC.NONE, SC.F1,   SC.F2,   SC.F3,   SC.F4,   SC.F5,   SC.F6,   SC.F7,   SC.F8,   SC.F9,   SC.F10,  SC.F11,  SC.F12,  SC.DEL,   SC.OEM1, SC.OEM2, SC.OEM3, SC.NONE,
+        SC.GRV,  SC.K1,   SC.K2,   SC.K3,   SC.K4,   SC.K5,   SC.K6,   SC.K7,   SC.K8,   SC.K9,   SC.K0,   SC.MINS, SC.EQL,  SC.BSPC, SC.PGUP,  SC.NLCK, SC.PSLS, SC.PAST, SC.PMNS,
+        SC.TAB,  SC.Q,    SC.W,    SC.E,    SC.R,    SC.T,    SC.Y,    SC.U,    SC.I,    SC.O,    SC.P,    SC.LBRC, SC.RBRC, SC.BSLS, SC.PGDN,  SC.P7,   SC.P8,   SC.P9,   SC.PPLS,
+        SC.CAPS, SC.A,    SC.S,    SC.D,    SC.F,    SC.G,    SC.H,    SC.J,    SC.K,    SC.L,    SC.SCLN, SC.QUOT, SC.ENT,  SC.HOME, SC.NONE,  SC.P4,   SC.P5,   SC.P6,   SC.NONE,
+        SC.LSFT, SC.NONE, SC.Z,    SC.X,    SC.C,    SC.V,    SC.B,    SC.N,    SC.M,    SC.COMM, SC.DOT,  SC.NONE, SC.SLSH, SC.RSFT, SC.UP,    SC.P1,   SC.P2,   SC.P3,   SC.PENT,
+        SC.LCTL, SC.LGUI, SC.LALT, SC.NONE, SC.NONE, SC.NONE, SC.SPC,  SC.NONE, SC.NONE, SC.RGUI, SC.FN,   SC.RCTL, SC.LEFT, SC.DOWN, SC.RIGHT, SC.NONE, SC.P0,   SC.PDOT, SC.NONE,
     ),
 )
 
@@ -135,53 +125,31 @@ LAYOUT_KEYCHRON_K2_HE_ANSI = KeychronLayout(
     rows=6,
     cols=16,
     cells=(
-        _ESC,  _F1,   _F2,   _F3,   _F4,   _F5,   _F6,   _F7,   _F8,   _F9,   _F10,  _F11,  _F12,  _PRTSCR, _DEL,  _OEM2,
-        _GRV,  _1,    _2,    _3,    _4,    _5,    _6,    _7,    _8,    _9,    _0,    _MINS, _EQL,  _BSPC,   _PGUP, _NONE,
-        _TAB,  _Q,    _W,    _E,    _R,    _T,    _Y,    _U,    _I,    _O,    _P,    _LBRC, _RBRC, _BSLS,   _PGDN, _NONE,
-        _CAPS, _A,    _S,    _D,    _F,    _G,    _H,    _J,    _K,    _L,    _SCLN, _QUOT, _ENT,  _HOME,   _NONE, _NONE,
-        _LSFT, _NONE, _Z,    _X,    _C,    _V,    _B,    _N,    _M,    _COMM, _DOT,  _SLSH, _RSFT, _UP,     _END,  _NONE,
-        _LCTL, _LGUI, _LALT, _NONE, _NONE, _NONE, _SPC,  _NONE, _NONE, _RALT, _FN,   _RCTL, _LEFT, _DOWN,   _RIGHT, _NONE,
+        SC.ESC,  SC.F1,   SC.F2,   SC.F3,   SC.F4,   SC.F5,   SC.F6,   SC.F7,   SC.F8,   SC.F9,   SC.F10,  SC.F11,  SC.F12,  SC.PRTSCR, SC.DEL,  SC.OEM2,
+        SC.GRV,  SC.K1,   SC.K2,   SC.K3,   SC.K4,   SC.K5,   SC.K6,   SC.K7,   SC.K8,   SC.K9,   SC.K0,   SC.MINS, SC.EQL,  SC.BSPC,   SC.PGUP, SC.NONE,
+        SC.TAB,  SC.Q,    SC.W,    SC.E,    SC.R,    SC.T,    SC.Y,    SC.U,    SC.I,    SC.O,    SC.P,    SC.LBRC, SC.RBRC, SC.BSLS,   SC.PGDN, SC.NONE,
+        SC.CAPS, SC.A,    SC.S,    SC.D,    SC.F,    SC.G,    SC.H,    SC.J,    SC.K,    SC.L,    SC.SCLN, SC.QUOT, SC.ENT,  SC.HOME,   SC.NONE, SC.NONE,
+        SC.LSFT, SC.NONE, SC.Z,    SC.X,    SC.C,    SC.V,    SC.B,    SC.N,    SC.M,    SC.COMM, SC.DOT,  SC.SLSH, SC.RSFT, SC.UP,     SC.END,  SC.NONE,
+        SC.LCTL, SC.LGUI, SC.LALT, SC.NONE, SC.NONE, SC.NONE, SC.SPC,  SC.NONE, SC.NONE, SC.RALT, SC.FN,   SC.RCTL, SC.LEFT, SC.DOWN,   SC.RIGHT, SC.NONE,
     ),
 )
 
-LAYOUT_KEYCHRON_K2_HE_ISO = KeychronLayout(
-    rows=6,
-    cols=16,
-    cells=(
-        _ESC,  _F1,   _F2,   _F3,   _F4,   _F5,   _F6,   _F7,   _F8,   _F9,   _F10,  _F11,  _F12,  _PRTSCR, _DEL,  _OEM2,
-        _GRV,  _1,    _2,    _3,    _4,    _5,    _6,    _7,    _8,    _9,    _0,    _MINS, _EQL,  _BSPC,   _PGUP, _NONE,
-        _TAB,  _Q,    _W,    _E,    _R,    _T,    _Y,    _U,    _I,    _O,    _P,    _LBRC, _RBRC, _ENT,    _PGDN, _NONE,
-        _CAPS, _A,    _S,    _D,    _F,    _G,    _H,    _J,    _K,    _L,    _SCLN, _QUOT, _NUHS, _HOME,   _NONE, _NONE,
-        _LSFT, _NUBS, _Z,    _X,    _C,    _V,    _B,    _N,    _M,    _COMM, _DOT,  _SLSH, _RSFT, _UP,     _END,  _NONE,
-        _LCTL, _LGUI, _LALT, _NONE, _NONE, _NONE, _SPC,  _NONE, _NONE, _RALT, _FN,   _RCTL, _LEFT, _DOWN,   _RIGHT, _NONE,
-    ),
-)
+LAYOUT_KEYCHRON_K2_HE_ISO = _layout_overrides(LAYOUT_KEYCHRON_K2_HE_ANSI, _ISO_75_OVERRIDES)
 
 LAYOUT_LEMOKEY_P1_HE_ANSI = KeychronLayout(
     rows=6,
     cols=15,
     cells=(
-        _ESC,  _F1,   _F2,   _F3,   _F4,   _F5,   _F6,   _F7,   _F8,   _F9,   _F10,  _F11,  _F12,  _DEL,  _NONE,
-        _GRV,  _1,    _2,    _3,    _4,    _5,    _6,    _7,    _8,    _9,    _0,    _MINS, _EQL,  _BSPC, _HOME,
-        _TAB,  _Q,    _W,    _E,    _R,    _T,    _Y,    _U,    _I,    _O,    _P,    _LBRC, _RBRC, _BSLS, _PGUP,
-        _CAPS, _A,    _S,    _D,    _F,    _G,    _H,    _J,    _K,    _L,    _SCLN, _QUOT, _ENT,  _PGDN, _NONE,
-        _LSFT, _NONE, _Z,    _X,    _C,    _V,    _B,    _N,    _M,    _COMM, _DOT,  _NONE, _SLSH, _RSFT, _UP,
-        _LCTL, _LGUI, _LALT, _NONE, _NONE, _NONE, _SPC,  _NONE, _NONE, _RGUI, _FN,   _RCTL, _LEFT, _DOWN, _RIGHT,
+        SC.ESC,  SC.F1,   SC.F2,   SC.F3,   SC.F4,   SC.F5,   SC.F6,   SC.F7,   SC.F8,   SC.F9,   SC.F10,  SC.F11,  SC.F12,  SC.DEL,  SC.NONE,
+        SC.GRV,  SC.K1,   SC.K2,   SC.K3,   SC.K4,   SC.K5,   SC.K6,   SC.K7,   SC.K8,   SC.K9,   SC.K0,   SC.MINS, SC.EQL,  SC.BSPC, SC.HOME,
+        SC.TAB,  SC.Q,    SC.W,    SC.E,    SC.R,    SC.T,    SC.Y,    SC.U,    SC.I,    SC.O,    SC.P,    SC.LBRC, SC.RBRC, SC.BSLS, SC.PGUP,
+        SC.CAPS, SC.A,    SC.S,    SC.D,    SC.F,    SC.G,    SC.H,    SC.J,    SC.K,    SC.L,    SC.SCLN, SC.QUOT, SC.ENT,  SC.PGDN, SC.NONE,
+        SC.LSFT, SC.NONE, SC.Z,    SC.X,    SC.C,    SC.V,    SC.B,    SC.N,    SC.M,    SC.COMM, SC.DOT,  SC.NONE, SC.SLSH, SC.RSFT, SC.UP,
+        SC.LCTL, SC.LGUI, SC.LALT, SC.NONE, SC.NONE, SC.NONE, SC.SPC,  SC.NONE, SC.NONE, SC.RGUI, SC.FN,   SC.RCTL, SC.LEFT, SC.DOWN, SC.RIGHT,
     ),
 )
 
-LAYOUT_LEMOKEY_P1_HE_ISO = KeychronLayout(
-    rows=6,
-    cols=15,
-    cells=(
-        _ESC,  _F1,   _F2,   _F3,   _F4,   _F5,   _F6,   _F7,   _F8,   _F9,   _F10,  _F11,  _F12,  _DEL,  _NONE,
-        _GRV,  _1,    _2,    _3,    _4,    _5,    _6,    _7,    _8,    _9,    _0,    _MINS, _EQL,  _BSPC, _HOME,
-        _TAB,  _Q,    _W,    _E,    _R,    _T,    _Y,    _U,    _I,    _O,    _P,    _LBRC, _RBRC, _ENT,  _PGUP,
-        _CAPS, _A,    _S,    _D,    _F,    _G,    _H,    _J,    _K,    _L,    _SCLN, _QUOT, _NUHS, _PGDN, _NONE,
-        _LSFT, _NUBS, _Z,    _X,    _C,    _V,    _B,    _N,    _M,    _COMM, _DOT,  _NONE, _SLSH, _RSFT, _UP,
-        _LCTL, _LGUI, _LALT, _NONE, _NONE, _NONE, _SPC,  _NONE, _NONE, _RGUI, _FN,   _RCTL, _LEFT, _DOWN, _RIGHT,
-    ),
-)
+LAYOUT_LEMOKEY_P1_HE_ISO = _layout_overrides(LAYOUT_LEMOKEY_P1_HE_ANSI, _ISO_75_OVERRIDES)
 
 KEYCHRON_MODELS: dict[tuple[int, int], tuple[str, str, KeychronLayout]] = {
     (KEYCHRON_VID, 0x0B10): ("Keychron", "Keychron Q1 HE", LAYOUT_KEYCHRON_Q1_HE_ANSI),
@@ -220,44 +188,6 @@ def build_keychron_all_request() -> bytes:
     return bytes(buf)
 
 
-def build_keychron_version_reply(am_version: int = 4, custom_firmware: bool = False) -> bytes:
-    """Build a synthetic 32-byte Keychron AMC_GET_VERSION reply for fixtures/tests."""
-    buf = bytearray(32)
-    buf[0] = KC_HE_CMD
-    buf[1] = AMC_GET_VERSION
-    buf[2] = am_version & 0xFF
-    if custom_firmware:
-        buf[31] = ANALOGSENSE_CUSTOM_FW_MARKER
-    return bytes(buf)
-
-
-def build_keychron_single_reply(travel: int, am_version: int = 4) -> bytes:
-    """Build a synthetic 32-byte Keychron stock single-key travel reply."""
-    buf = bytearray(32)
-    buf[0] = KC_HE_CMD
-    buf[1] = AMC_GET_REALTIME_TRAVEL
-    offset = 6 if am_version >= 4 else 3
-    buf[offset] = max(0, min(255, int(travel)))
-    return bytes(buf)
-
-
-def build_keychron_full_replies(matrix_travels: dict[int, int]) -> list[bytes]:
-    """Build 4 synthetic 32-byte AnalogSense custom-firmware full-matrix replies (4 x 30 bytes)."""
-    combined = bytearray(_FULL_REPORT_CHUNK_SIZE * _FULL_REPORT_CHUNKS)
-    for idx, val in matrix_travels.items():
-        if 0 <= idx < len(combined):
-            combined[idx] = max(0, min(255, int(val)))
-    packets: list[bytes] = []
-    for chunk in range(_FULL_REPORT_CHUNKS):
-        buf = bytearray(32)
-        buf[0] = KC_HE_CMD
-        buf[1] = AMC_GET_REALTIME_TRAVEL_ALL
-        start = chunk * _FULL_REPORT_CHUNK_SIZE
-        buf[2:32] = combined[start : start + _FULL_REPORT_CHUNK_SIZE]
-        packets.append(bytes(buf))
-    return packets
-
-
 def _normalize_travel(travel: int) -> float:
     if travel < KEYCHRON_NOISE_FLOOR:
         return 0.0
@@ -269,7 +199,7 @@ def _read_matching_packet(
     cmd: int,
     subcmd: int,
     max_reads: int = 6,
-    timeout_ms: int = 2,
+    timeout_ms: int = DEFAULT_POLL_TIMEOUT_MS,
 ) -> bytes | None:
     for _ in range(max_reads):
         data = handle.read(64, timeout_ms=timeout_ms)
@@ -308,7 +238,7 @@ class KeychronAdapter(HidProtocolAdapter):
         self._key_id_to_index: dict[str, int] = {}
         self._valid_indices: list[int] = []
         for idx, sc in enumerate(layout.cells):
-            if sc != _NONE:
+            if sc != SC.NONE:
                 self._valid_indices.append(idx)
                 kid = analogsense_scancode_to_key_id(sc)
                 if kid is not None and kid not in self._key_id_to_index:
@@ -320,7 +250,6 @@ class KeychronAdapter(HidProtocolAdapter):
         self._scan_cursor: int = 0
         self._active_keys: set[str] = set()
         self._active_indices: set[int] = set()
-        self._push_chunks: list[bytes] = []
 
     @property
     def has_custom_firmware(self) -> bool:
@@ -333,7 +262,7 @@ class KeychronAdapter(HidProtocolAdapter):
     def _index_to_key_id(self, idx: int) -> str:
         if 0 <= idx < len(self._layout.cells):
             sc = self._layout.cells[idx]
-            if sc != _NONE:
+            if sc != SC.NONE:
                 mapped = analogsense_scancode_to_key_id(sc)
                 if mapped is not None:
                     return mapped
@@ -362,7 +291,7 @@ class KeychronAdapter(HidProtocolAdapter):
         if model_entry is None:
             return None
         vendor_name, model_name, layout = model_entry
-        key_count = sum(1 for sc in layout.cells if sc != _NONE)
+        key_count = sum(1 for sc in layout.cells if sc != SC.NONE)
         return InputDeviceDescriptor(
             backend="hid",
             protocol_id=self.protocol_id,
@@ -384,8 +313,15 @@ class KeychronAdapter(HidProtocolAdapter):
         return KeychronAdapter(vendor_id=descriptor.vendor_id, product_id=descriptor.product_id)
 
     def _run_handshake(self, handle: HidHandle) -> bool:
+        drain_stale_input(handle)
         handle.write(build_keychron_version_request())
-        reply = _read_matching_packet(handle, KC_HE_CMD, AMC_GET_VERSION, max_reads=8, timeout_ms=5)
+        reply = _read_matching_packet(
+            handle,
+            KC_HE_CMD,
+            AMC_GET_VERSION,
+            max_reads=8,
+            timeout_ms=KEYCHRON_HANDSHAKE_TIMEOUT_MS,
+        )
         if reply is None:
             return False
         self._am_version = reply[2]
@@ -400,11 +336,8 @@ class KeychronAdapter(HidProtocolAdapter):
         self._scan_cursor = 0
         self._active_keys.clear()
         self._active_indices.clear()
-        self._push_chunks.clear()
 
-        for _ in range(16):
-            if not handle.read(64):
-                break
+        drain_stale_input(handle, max_reads=16)
         self._run_handshake(handle)
 
     def initial_status_override(self) -> tuple[DeviceStatus, str] | None:
@@ -439,17 +372,7 @@ class KeychronAdapter(HidProtocolAdapter):
         samples = list(current_by_key.values())
         current_keys = set(current_by_key.keys())
 
-        for released_key in sorted(self._active_keys - current_keys):
-            samples.append(
-                AnalogSample(
-                    device_id=device_id,
-                    key_id=released_key,
-                    normalized=0.0,
-                    raw_value=0.0,
-                    raw_unit="u8",
-                    timestamp=timestamp,
-                )
-            )
+        samples.extend(emit_released_samples(self._active_keys, current_keys, device_id, "u8", timestamp))
 
         emitted = current_keys | self._active_keys
         for idx in self._resolve_watched_indices(watched_keys):
@@ -470,29 +393,14 @@ class KeychronAdapter(HidProtocolAdapter):
         self._active_keys = current_keys
         return samples
 
-    def parse_input_report(
-        self,
-        report: bytes,
-        device_id: str,
-        timestamp: float,
-    ) -> list[AnalogSample]:
-        """Parse unsolicited 4-chunk AnalogSense QMK full-matrix push reports (0xA9:0x31)."""
-        if len(report) < 32 or report[0] != KC_HE_CMD or report[1] != AMC_GET_REALTIME_TRAVEL_ALL:
-            return []
-        self._push_chunks.append(report[2:32])
-        if len(self._push_chunks) < _FULL_REPORT_CHUNKS:
-            return []
-        combined = b"".join(self._push_chunks[:_FULL_REPORT_CHUNKS])
-        self._push_chunks.clear()
-        return self._decode_full_matrix(combined, device_id=device_id, watched_keys=None, timestamp=timestamp)
-
     def _poll_full_matrix(
         self,
         handle: HidHandle,
         device_id: str,
         watched_keys: set[str] | None,
         timestamp: float,
-    ) -> list[AnalogSample]:
+    ) -> PollResult:
+        drain_stale_input(handle)
         handle.write(build_keychron_all_request())
         chunks: list[bytes] = []
         for _ in range(_FULL_REPORT_CHUNKS):
@@ -501,16 +409,21 @@ class KeychronAdapter(HidProtocolAdapter):
                 KC_HE_CMD,
                 AMC_GET_REALTIME_TRAVEL_ALL,
                 max_reads=6,
-                timeout_ms=2,
+                timeout_ms=DEFAULT_POLL_TIMEOUT_MS,
             )
             if pkt is None or len(pkt) < 32:
-                self.last_poll_responded = False
-                return []
+                drain_stale_input(handle)
+                return PollResult([], responded=False)
             chunks.append(pkt[2:32])
 
-        self.last_poll_responded = True
         combined = b"".join(chunks)
-        return self._decode_full_matrix(combined, device_id=device_id, watched_keys=watched_keys, timestamp=timestamp)
+        samples = self._decode_full_matrix(
+            combined,
+            device_id=device_id,
+            watched_keys=watched_keys,
+            timestamp=timestamp,
+        )
+        return PollResult(samples, responded=True)
 
     def _poll_stock_single(
         self,
@@ -518,14 +431,17 @@ class KeychronAdapter(HidProtocolAdapter):
         device_id: str,
         watched_keys: set[str] | None,
         timestamp: float,
-    ) -> list[AnalogSample]:
+    ) -> PollResult:
         if watched_keys is not None:
             indices_to_poll = self._resolve_watched_indices(watched_keys)
+            watched_resolved = {self._index_to_key_id(idx) for idx in indices_to_poll} | watched_keys
+            self._active_keys.intersection_update(watched_resolved)
+            self._active_indices.intersection_update(indices_to_poll)
         else:
             # Bind/Learn scan: poll a bounded slice per tick plus any currently pressed keys
             total = len(self._valid_indices)
             if total == 0:
-                return []
+                return PollResult([], responded=True)
             batch: list[int] = []
             for _ in range(min(_STOCK_SCAN_BATCH_SIZE, total)):
                 batch.append(self._valid_indices[self._scan_cursor])
@@ -536,7 +452,7 @@ class KeychronAdapter(HidProtocolAdapter):
             indices_to_poll = batch
 
         if not indices_to_poll:
-            return []
+            return PollResult([], responded=True)
 
         value_offset = 6 if self._am_version >= 4 else 3
         samples: list[AnalogSample] = []
@@ -545,13 +461,14 @@ class KeychronAdapter(HidProtocolAdapter):
         for idx in indices_to_poll:
             row = idx // self._layout.cols
             col = idx % self._layout.cols
+            drain_stale_input(handle)
             handle.write(build_keychron_single_request(row, col))
             pkt = _read_matching_packet(
                 handle,
                 KC_HE_CMD,
                 AMC_GET_REALTIME_TRAVEL,
                 max_reads=4,
-                timeout_ms=2,
+                timeout_ms=DEFAULT_POLL_TIMEOUT_MS,
             )
             if pkt is None or len(pkt) <= value_offset:
                 continue
@@ -577,8 +494,7 @@ class KeychronAdapter(HidProtocolAdapter):
                 )
             )
 
-        self.last_poll_responded = any_replied
-        return samples
+        return PollResult(samples, responded=any_replied)
 
     def poll_once(
         self,
@@ -586,10 +502,9 @@ class KeychronAdapter(HidProtocolAdapter):
         device_id: str,
         watched_keys: set[str] | None,
         timestamp: float,
-    ) -> list[AnalogSample]:
+    ) -> PollResult:
         if not self._handshake_done and not self._run_handshake(handle):
-            self.last_poll_responded = False
-            return []
+            return PollResult([], responded=False)
 
         if self._has_full_report:
             return self._poll_full_matrix(handle, device_id, watched_keys, timestamp)

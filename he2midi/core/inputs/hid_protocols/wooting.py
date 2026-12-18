@@ -9,7 +9,7 @@ from __future__ import annotations
 from ..base import AnalogSample, DeviceStatus, InputDeviceDescriptor, TransportMode
 from ..hid_transport import HidDeviceInfo, HidHandle
 from ..keycodes import analogsense_scancode_to_key_id
-from .base import HidProtocolAdapter, build_stable_hid_device_id
+from .base import HidProtocolAdapter, build_stable_hid_device_id, emit_released_samples
 
 WOOTING_VID = 0x31E3
 WOOTING_LEGACY_VID = 0x03EB
@@ -19,57 +19,6 @@ WOOTING_LEGACY_PIDS: dict[int, str] = {
 }
 WOOTING_V1_USAGE_PAGE = 0xFF54
 WOOTING_V2_USAGE_PAGE = 0xFF53
-
-
-def build_wooting_v1_report(entries: list[tuple[int, int]], report_size: int = 48) -> bytes:
-    """Build a synthetic Wooting Analog v1 (0xFF54) input report for fixtures and tests.
-
-    Each entry is ``(scancode_u16, value_u8)`` encoded as big-endian u16 + u8.
-    """
-    buf = bytearray(max(report_size, len(entries) * 3))
-    offset = 0
-    for scancode, value in entries:
-        if offset + 3 > len(buf):
-            break
-        buf[offset] = (scancode >> 8) & 0xFF
-        buf[offset + 1] = scancode & 0xFF
-        buf[offset + 2] = max(0, min(255, int(value)))
-        offset += 3
-    return bytes(buf)
-
-
-def build_wooting_v2_report(
-    entries: list[tuple[int, int, int, bool]] | list[tuple[int, int]],
-    report_size: int = 64,
-) -> bytes:
-    """Build a synthetic Wooting Analog v2 (0xFF53) input report for fixtures and tests.
-
-    Entries may be ``(scancode_u16, value_u10)`` or
-    ``(scancode_u16, value_u10, matrix_pos, actuated)``.
-    """
-    buf = bytearray(max(report_size, len(entries) * 4))
-    offset = 0
-    for entry in entries:
-        if offset + 4 > len(buf):
-            break
-        if len(entry) == 2:
-            scancode, value = entry
-            matrix_pos = 0
-            actuated = value > 0
-        else:
-            scancode, value, matrix_pos, actuated = entry
-        clamped = max(0, min(1023, int(value)))
-        scancode_lo = scancode & 0xFF
-        scancode_hi = (scancode >> 8) & 0x0F
-        value_lo = clamped & 0x03
-        value_hi = (clamped >> 2) & 0xFF
-        packed = (value_lo << 6) | (scancode_hi << 2) | (1 if actuated else 0)
-        buf[offset] = matrix_pos & 0xFF
-        buf[offset + 1] = scancode_lo
-        buf[offset + 2] = packed
-        buf[offset + 3] = value_hi
-        offset += 4
-    return bytes(buf)
 
 
 class WootingV2Adapter(HidProtocolAdapter):
@@ -110,8 +59,8 @@ class WootingV2Adapter(HidProtocolAdapter):
         return WootingV2Adapter()
 
     def initialize(self, handle: HidHandle) -> None:
-        # Keep blocking mode so push reads respect timeout_ms without spinning CPU.
-        handle.set_nonblocking(False)
+        # Non-blocking mode ensures timeout_ms=0 drains never block; timeout_ms > 0 still waits in hidapi.
+        handle.set_nonblocking(True)
         self._active_keys.clear()
 
     def parse_input_report(
@@ -153,18 +102,7 @@ class WootingV2Adapter(HidProtocolAdapter):
 
         samples = list(current_by_key.values())
         current_keys = set(current_by_key.keys())
-        for released_key in sorted(self._active_keys - current_keys):
-            samples.append(
-                AnalogSample(
-                    device_id=device_id,
-                    key_id=released_key,
-                    normalized=0.0,
-                    raw_value=0.0,
-                    raw_unit="u10",
-                    timestamp=timestamp,
-                )
-            )
-
+        samples.extend(emit_released_samples(self._active_keys, current_keys, device_id, "u10", timestamp))
         self._active_keys = current_keys
         return samples
 
@@ -216,7 +154,7 @@ class WootingV1Adapter(HidProtocolAdapter):
         return WootingV1Adapter()
 
     def initialize(self, handle: HidHandle) -> None:
-        handle.set_nonblocking(False)
+        handle.set_nonblocking(True)
         self._active_keys.clear()
 
     def parse_input_report(
@@ -253,17 +191,6 @@ class WootingV1Adapter(HidProtocolAdapter):
 
         samples = list(current_by_key.values())
         current_keys = set(current_by_key.keys())
-        for released_key in sorted(self._active_keys - current_keys):
-            samples.append(
-                AnalogSample(
-                    device_id=device_id,
-                    key_id=released_key,
-                    normalized=0.0,
-                    raw_value=0.0,
-                    raw_unit="u8",
-                    timestamp=timestamp,
-                )
-            )
-
+        samples.extend(emit_released_samples(self._active_keys, current_keys, device_id, "u8", timestamp))
         self._active_keys = current_keys
         return samples

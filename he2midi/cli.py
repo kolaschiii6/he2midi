@@ -13,7 +13,7 @@ import time
 from typing import Iterator, TextIO
 
 from . import __version__
-from .core.config import AppConfig, get_config_path, legacy_channel_index_from_source
+from .core.config import AppConfig, get_config_path
 from .core.diagnostics import (
     capture_hid_jsonl,
     collect_devices_report,
@@ -187,7 +187,7 @@ def _format_meter_lines(snap: EngineSnapshot, cfg: AppConfig, max_width: int) ->
         snap.key_label
         or binding.source.key_label
         or format_key_label(binding.source.key_id)
-        or f"key{legacy_channel_index_from_source(binding.source)}"
+        or "unbound"
     )
     dev_tag = snap.device_name or snap.input_backend or "none"
 
@@ -236,6 +236,7 @@ def _prompt_on_status_line(prompt: str) -> str:
     """Show an inline input prompt on the bottom status line without disturbing the meter lines above."""
     sys.stdout.write(f"\r\x1b[2K\x1b[?25h{prompt}")
     sys.stdout.flush()
+    posix_restore: tuple[int, list] | None = None
     if sys.platform != "win32" and sys.stdin.isatty():
         import termios
 
@@ -244,20 +245,30 @@ def _prompt_on_status_line(prompt: str) -> str:
         cooked = list(cbreak_attrs)
         cooked[3] = cooked[3] | termios.ICANON | termios.ECHO
         termios.tcsetattr(fd, termios.TCSADRAIN, cooked)
-        try:
-            val = input().strip()
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, cbreak_attrs)
-            sys.stdout.write("\x1b[1A\r\x1b[2K\x1b[?25l")
-            sys.stdout.flush()
-        return val
+        posix_restore = (fd, cbreak_attrs)
 
     try:
-        val = input().strip()
+        return input().strip()
     finally:
+        if posix_restore is not None:
+            import termios
+
+            termios.tcsetattr(posix_restore[0], termios.TCSADRAIN, posix_restore[1])
         sys.stdout.write("\x1b[1A\r\x1b[2K\x1b[?25l")
         sys.stdout.flush()
-    return val
+
+
+def _resolve_manager(
+    device_manager: DeviceManager | None,
+    *,
+    no_wooting_sdk: bool = False,
+) -> DeviceManager:
+    if device_manager is not None:
+        return device_manager
+    cfg, _ = AppConfig.load()
+    if no_wooting_sdk:
+        cfg.backends.enable_wooting_sdk = False
+    return create_default_device_manager(cfg.backends)
 
 
 # ------------------------------------------------------------------ Subcommands
@@ -269,10 +280,7 @@ def run_devices_command(
     stream: TextIO | None = None,
 ) -> int:
     out = stream if stream is not None else sys.stdout
-    cfg, _ = AppConfig.load()
-    if no_wooting_sdk:
-        cfg.backends.enable_wooting_sdk = False
-    manager = device_manager if device_manager is not None else create_default_device_manager(cfg.backends)
+    manager = _resolve_manager(device_manager, no_wooting_sdk=no_wooting_sdk)
     entries = collect_devices_report(manager)
 
     if as_json:
@@ -312,10 +320,7 @@ def run_diagnose_command(
     stream: TextIO | None = None,
 ) -> int:
     out = stream if stream is not None else sys.stdout
-    cfg, _ = AppConfig.load()
-    if no_wooting_sdk:
-        cfg.backends.enable_wooting_sdk = False
-    manager = device_manager if device_manager is not None else create_default_device_manager(cfg.backends)
+    manager = _resolve_manager(device_manager, no_wooting_sdk=no_wooting_sdk)
     midi_backend = midi if midi is not None else create_midi_backend()
     report = collect_diagnostics_report(manager, midi_backend, hid_transport=hid_transport)
 
@@ -434,6 +439,12 @@ def run_capture_command(
         f"(VID=0x{dev['vendor_id']:04x} PID=0x{dev['product_id']:04x} "
         f"UP=0x{dev['usage_page']:04x} IF={dev['interface_number']})\n"
     )
+    if result.packet_count == 0:
+        out.write(
+            "[CAPTURE] Note: 0 packets recorded. Read-only capture only sees unsolicited push reports "
+            "(e.g. Wooting, NuPhy, Razer); polled boards (Keychron, DrunkDeer, Madlions, SayoDevice) "
+            "only respond to host queries.\n"
+        )
     out.write(f"[CAPTURE] Saved sanitized JSONL fixture to: {result.out_path}\n")
     return 0
 
@@ -462,39 +473,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     subparsers = parser.add_subparsers(dest="command")
 
-    p_devices = subparsers.add_parser(
-        "devices",
-        help="List all discovered Hall Effect keyboards, keypads, and Gamepad inputs.",
-    )
-    p_devices.add_argument(
-        "--json",
-        action="store_true",
-        dest="as_json",
-        help="Output device list as machine-readable JSON.",
-    )
-    p_devices.add_argument(
-        "--no-wooting-sdk",
-        action="store_true",
-        dest="sub_no_wooting_sdk",
-        help="Disable optional Tier 2 host Wooting Analog SDK probing.",
-    )
-
-    p_diagnose = subparsers.add_parser(
-        "diagnose",
-        help="Run full hardware, HID, MIDI, and config diagnostics.",
-    )
-    p_diagnose.add_argument(
-        "--json",
-        action="store_true",
-        dest="as_json",
-        help="Output diagnostic report as machine-readable JSON.",
-    )
-    p_diagnose.add_argument(
-        "--no-wooting-sdk",
-        action="store_true",
-        dest="sub_no_wooting_sdk",
-        help="Disable optional Tier 2 host Wooting Analog SDK probing.",
-    )
+    for cmd, help_text in (
+        ("devices", "List all discovered Hall Effect keyboards, keypads, and Gamepad inputs."),
+        ("diagnose", "Run full hardware, HID, MIDI, and config diagnostics."),
+    ):
+        sub = subparsers.add_parser(cmd, help=help_text)
+        sub.add_argument(
+            "--json",
+            action="store_true",
+            dest="as_json",
+            help="Output as machine-readable JSON.",
+        )
+        sub.add_argument(
+            "--no-wooting-sdk",
+            action="store_true",
+            dest="sub_no_wooting_sdk",
+            help="Disable optional Tier 2 host Wooting Analog SDK probing.",
+        )
 
     p_capture = subparsers.add_parser(
         "capture",
@@ -696,9 +691,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                         confirm = _read_key_blocking()
                         if confirm == "y":
                             AppConfig.delete()
+                            engine.release_active_midi()
                             cfg.reset_to_defaults()
-                            engine.dsp.cfg = cfg.active_binding.dsp
-                            engine.dsp.reset()
+                            engine.reset_state_after_config_reset()
                             engine.connect_midi()
                             smooth_idx = 1
                             set_status("[CONFIG] Reset! Press any Hall Effect key firmly to bind...", ttl=0)
@@ -721,7 +716,14 @@ def run_cli(argv: list[str] | None = None) -> int:
     finally:
         sys.stdout.write("\x1b[?25h\n")
         sys.stdout.flush()
-        cfg.save()
-        engine.stop()
-        print("Saved config and exited cleanly.")
+        saved = True
+        try:
+            engine.stop()
+        finally:
+            try:
+                cfg.save()
+            except OSError as exc:
+                saved = False
+                print(f"[WARN] Failed to save config: {exc}", file=sys.stderr)
+        print("Saved config and exited cleanly." if saved else "Exited cleanly (config save failed).")
     return 0

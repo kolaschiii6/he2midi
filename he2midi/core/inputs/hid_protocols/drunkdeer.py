@@ -9,11 +9,19 @@ from __future__ import annotations
 from ..base import AnalogSample, DeviceStatus, InputDeviceDescriptor, TransportMode
 from ..hid_transport import HidDeviceInfo, HidHandle
 from ..keycodes import analogsense_scancode_to_key_id
-from .base import HidProtocolAdapter, build_stable_hid_device_id
+from .base import (
+    DEFAULT_POLL_TIMEOUT_MS,
+    HidProtocolAdapter,
+    PollResult,
+    build_stable_hid_device_id,
+    drain_stale_input,
+    emit_released_samples,
+)
 
 DRUNKDEER_VID = 0x352D
 DRUNKDEER_USAGE_PAGE = 0xFF00
 DRUNKDEER_REPORT_ID = 0x04
+DRUNKDEER_REPLY_OPCODE = 0xB7
 DRUNKDEER_MAX_TRAVEL = 40.0
 DRUNKDEER_CHUNK_PAYLOAD_LEN = 59  # 64 - 5 bytes per chunk (3 chunks = 177 matrix positions)
 
@@ -139,52 +147,13 @@ def drunkdeer_index_to_key_id(matrix_index: int) -> str:
     return f"matrix:{matrix_index}"
 
 
-def build_drunkdeer_reply_chunks(
-    matrix_values: dict[int, int],
-    include_report_id: bool = True,
-) -> list[bytes]:
-    """Build 3 synthetic DrunkDeer reply chunks (n=0, 1, 2) for fixtures and tests."""
-    combined = bytearray(DRUNKDEER_CHUNK_PAYLOAD_LEN * 3)
-    for idx, val in matrix_values.items():
-        if 0 <= idx < len(combined):
-            combined[idx] = max(0, min(255, int(val)))
-
-    chunks: list[bytes] = []
-    for n in range(3):
-        start = n * DRUNKDEER_CHUNK_PAYLOAD_LEN
-        payload = combined[start : start + DRUNKDEER_CHUNK_PAYLOAD_LEN]
-        if include_report_id:
-            pkt = bytearray(64)
-            pkt[0] = DRUNKDEER_REPORT_ID
-            pkt[1] = 0xB6
-            pkt[2] = 0x03
-            pkt[3] = 0x01
-            pkt[4] = n
-            pkt[5:64] = payload
-            chunks.append(bytes(pkt))
-        else:
-            pkt = bytearray(63)
-            pkt[0] = 0xB6
-            pkt[1] = 0x03
-            pkt[2] = 0x01
-            pkt[3] = n
-            pkt[4:63] = payload
-            chunks.append(bytes(pkt))
-    return chunks
-
-
 def _extract_chunk(packet: bytes | list[int]) -> tuple[int, bytes] | None:
-    """Extract (chunk_index, 59-byte payload) from a 64-byte hidapi or 63-byte WebHID packet."""
+    """Extract (chunk_index, 59-byte payload) from a 64-byte Report ID 0x04, opcode 0xB7 packet."""
     raw = bytes(packet)
-    if len(raw) >= 64 and raw[0] == DRUNKDEER_REPORT_ID:
+    if len(raw) >= 64 and raw[0] == DRUNKDEER_REPORT_ID and raw[1] == DRUNKDEER_REPLY_OPCODE:
         chunk_idx = raw[4]
         if 0 <= chunk_idx <= 2:
             return chunk_idx, raw[5:64]
-        return None
-    if len(raw) >= 63 and raw[0] != DRUNKDEER_REPORT_ID:
-        chunk_idx = raw[3]
-        if 0 <= chunk_idx <= 2:
-            return chunk_idx, raw[4:63]
     return None
 
 
@@ -205,7 +174,13 @@ class DrunkDeerAdapter(HidProtocolAdapter):
         self._active_keys: set[str] = set()
 
     def match(self, info: HidDeviceInfo) -> InputDeviceDescriptor | None:
-        if info.vendor_id != DRUNKDEER_VID or info.usage_page != DRUNKDEER_USAGE_PAGE:
+        # Guard against secondary 0xFF00 collections on Windows (usage >= 0x0002)
+        # while accepting Windows primary (0x0001) and Linux/hidraw (0x0000).
+        if (
+            info.vendor_id != DRUNKDEER_VID
+            or info.usage_page != DRUNKDEER_USAGE_PAGE
+            or info.usage not in (0x0000, 0x0001)
+        ):
             return None
         model = DRUNKDEER_MODEL_NAMES.get(info.product_id, "DrunkDeer HE Keyboard")
         return InputDeviceDescriptor(
@@ -230,9 +205,7 @@ class DrunkDeerAdapter(HidProtocolAdapter):
     def initialize(self, handle: HidHandle) -> None:
         handle.set_nonblocking(True)
         self._active_keys.clear()
-        for _ in range(16):
-            if not handle.read(64):
-                break
+        drain_stale_input(handle, max_reads=16)
 
     def _watched_indices(self, watched_keys: set[str] | None) -> dict[int, str]:
         if not watched_keys:
@@ -256,27 +229,32 @@ class DrunkDeerAdapter(HidProtocolAdapter):
         device_id: str,
         watched_keys: set[str] | None,
         timestamp: float,
-    ) -> list[AnalogSample]:
+    ) -> PollResult:
+        drain_stale_input(handle)
         handle.write(DRUNKDEER_POLL_PACKET)
 
-        chunks: dict[int, bytes] = {}
+        chunks: list[bytes] = []
+        expected_chunk = 0
         for _ in range(8):
-            data = handle.read(64, timeout_ms=2)
+            data = handle.read(64, timeout_ms=DEFAULT_POLL_TIMEOUT_MS)
             if not data:
                 break
             extracted = _extract_chunk(data)
             if extracted is None:
                 continue
             chunk_idx, payload = extracted
-            chunks[chunk_idx] = payload
-            if len(chunks) == 3:
+            if chunk_idx != expected_chunk:
+                drain_stale_input(handle)
+                return PollResult([], responded=False)
+            chunks.append(payload)
+            expected_chunk += 1
+            if expected_chunk == 3:
                 break
 
         if len(chunks) < 3:
-            self.last_poll_responded = False
-            return []
+            drain_stale_input(handle)
+            return PollResult([], responded=False)
 
-        self.last_poll_responded = True
         combined = chunks[0] + chunks[1] + chunks[2]
 
         current_by_key: dict[str, AnalogSample] = {}
@@ -297,17 +275,7 @@ class DrunkDeerAdapter(HidProtocolAdapter):
         current_keys = set(current_by_key.keys())
 
         # Emit explicit 0.0 releases for previously pressed keys
-        for released_key in sorted(self._active_keys - current_keys):
-            samples.append(
-                AnalogSample(
-                    device_id=device_id,
-                    key_id=released_key,
-                    normalized=0.0,
-                    raw_value=0.0,
-                    raw_unit="u8",
-                    timestamp=timestamp,
-                )
-            )
+        samples.extend(emit_released_samples(self._active_keys, current_keys, device_id, "u8", timestamp))
 
         # Ensure watched keys always have a fresh baseline/resting reading
         emitted_keys = current_keys | self._active_keys
@@ -326,4 +294,4 @@ class DrunkDeerAdapter(HidProtocolAdapter):
                 )
 
         self._active_keys = current_keys
-        return samples
+        return PollResult(samples, responded=True)

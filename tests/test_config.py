@@ -13,7 +13,6 @@ from he2midi.core.config import (
     PRESETS,
     AppConfig,
     get_config_path,
-    legacy_channel_index_from_source,
 )
 
 
@@ -113,7 +112,6 @@ class TestAppConfigV3(unittest.TestCase):
             self.assertEqual(b.source.raw_min, 15.0)
             self.assertEqual(b.source.raw_max, 3920.0)
             self.assertTrue(b.source.use_custom_range)
-            self.assertEqual(legacy_channel_index_from_source(b.source), 2)
             self.assertEqual(b.midi.channel, 3)
             self.assertEqual(b.midi.cc_number, 7)
             self.assertEqual(b.dsp.curve, "exp")
@@ -148,7 +146,6 @@ class TestAppConfigV3(unittest.TestCase):
             self.assertTrue(existed_x)
             self.assertEqual(loaded_x.active_binding.source.backend, "gamepad_win")
             self.assertEqual(loaded_x.active_binding.source.key_id, "gamepad:xinput:1:rt")
-            self.assertEqual(legacy_channel_index_from_source(loaded_x.active_binding.source), 7)
 
             cfg_d = Path(tmp) / "dinput.json"
             cfg_d.write_text(
@@ -163,7 +160,6 @@ class TestAppConfigV3(unittest.TestCase):
             loaded_d, existed_d = AppConfig.load(cfg_d)
             self.assertTrue(existed_d)
             self.assertEqual(loaded_d.active_binding.source.key_id, "gamepad:dinput:1:z")
-            self.assertEqual(legacy_channel_index_from_source(loaded_d.active_binding.source), 108)
 
     def test_cross_platform_config_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

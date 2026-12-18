@@ -18,6 +18,7 @@ NUPHY_REPORT_TYPE = 0xA0
 
 NUPHY_FIELD75_V2_PID = 0x6132
 NUPHY_AIR_HE_PIDS = frozenset({0x6120, 0xFEE0})
+NUPHY_800_SCALE_PIDS = frozenset({0x6130, 0x6140})
 
 NUPHY_MODEL_NAMES: dict[int, str] = {
     0x6120: "NuPhy Air75 HE",
@@ -50,28 +51,6 @@ def nuphy_scancode_to_key_id(raw_scancode: int) -> str | None:
     if (raw_scancode >> 8) == 0:
         return analogsense_scancode_to_key_id(raw_scancode & 0xFF)
     return f"matrix:{raw_scancode}"
-
-
-def build_nuphy_report(
-    raw_scancode: int,
-    value_u16: int = 0,
-    travel_u16: int = 0,
-    max_travel_u16: int = 0,
-    report_size: int = 16,
-) -> bytes:
-    """Build a synthetic NuPhy 0xA0 push report for fixtures and tests."""
-    buf = bytearray(max(16, report_size))
-    buf[0] = NUPHY_REPORT_TYPE
-    buf[1] = 0x10
-    buf[2] = (raw_scancode >> 8) & 0xFF
-    buf[3] = raw_scancode & 0xFF
-    buf[4] = (value_u16 >> 8) & 0xFF
-    buf[5] = value_u16 & 0xFF
-    buf[6] = (travel_u16 >> 8) & 0xFF
-    buf[7] = travel_u16 & 0xFF
-    buf[14] = (max_travel_u16 >> 8) & 0xFF
-    buf[15] = max_travel_u16 & 0xFF
-    return bytes(buf)
 
 
 class NuPhyAdapter(HidProtocolAdapter):
@@ -118,7 +97,7 @@ class NuPhyAdapter(HidProtocolAdapter):
         return NuPhyAdapter(product_id=descriptor.product_id)
 
     def initialize(self, handle: HidHandle) -> None:
-        handle.set_nonblocking(False)
+        handle.set_nonblocking(True)
 
     def parse_input_report(
         self,
@@ -150,16 +129,41 @@ class NuPhyAdapter(HidProtocolAdapter):
                 )
             ]
 
-        # Standard NuPhy HE models: bytes 4..5 encode normalized travel * 1600 (Air HE) or * 800 (Field75/Halo65).
-        # Fall back to report[7] / 200.0 if firmware only populates the 8-bit travel byte.
-        value_u16 = (report[4] << 8) | report[5]
-        denom = 1600.0 if self._product_id in NUPHY_AIR_HE_PIDS else 800.0
-        if value_u16 > 0:
-            normalized = min(1.0, float(value_u16) / denom)
-        elif report[7] > 0:
-            normalized = min(1.0, float(report[7]) / 200.0)
+        if self._product_id in NUPHY_AIR_HE_PIDS or self._product_id in NUPHY_800_SCALE_PIDS:
+            # Known NuPhy HE models: bytes 4..5 encode travel * 1600 (Air HE) or * 800 (Field75/Halo65).
+            # Fall back to report[7] / 200.0 if firmware only populates the 8-bit travel byte.
+            value_u16 = (report[4] << 8) | report[5]
+            denom = 1600.0 if self._product_id in NUPHY_AIR_HE_PIDS else 800.0
+            if value_u16 > 0:
+                normalized = min(1.0, float(value_u16) / denom)
+            elif report[7] > 0:
+                normalized = min(1.0, float(report[7]) / 200.0)
+            else:
+                normalized = 0.0
         else:
-            normalized = 0.0
+            # Unrecognized NuPhy PIDs: auto-detect V2 max_travel, else prefer scale-independent
+            # report[7] / 200.0, else default bytes 4..5 denominator to 1600.0 to avoid 50% clamping.
+            max_travel_01mm = ((report[14] << 8) | report[15]) if len(report) >= 16 else 0
+            if len(report) >= 16 and 100 <= max_travel_01mm <= 600:
+                travel_01mm = (report[6] << 8) | report[7]
+                normalized = min(1.0, float(travel_01mm) / float(max_travel_01mm))
+                return [
+                    AnalogSample(
+                        device_id=device_id,
+                        key_id=key_id,
+                        normalized=normalized,
+                        raw_value=float(travel_01mm) / 100.0,
+                        raw_unit="mm",
+                        timestamp=timestamp,
+                    )
+                ]
+            value_u16 = (report[4] << 8) | report[5]
+            if value_u16 > 0:
+                normalized = min(1.0, float(value_u16) / 1600.0)
+            elif report[6] == 0 and report[7] > 0:
+                normalized = min(1.0, float(report[7]) / 200.0)
+            else:
+                normalized = 0.0
 
         return [
             AnalogSample(

@@ -16,15 +16,18 @@ from he2midi.core.inputs.base import (
 from he2midi.core.inputs.gamepad_win import GamepadWinBackend
 from he2midi.core.inputs.hid_backend import HidBackend
 from he2midi.core.inputs.hid_protocols.base import HidProtocolAdapter, build_stable_hid_device_id
-from he2midi.core.inputs.hid_protocols.sayo_v2 import SayoV2Adapter, build_sayo_v2_reply_packet
-from he2midi.core.inputs.hid_transport import FakeHidHandle, FakeHidTransport, HidDeviceInfo
+from he2midi.core.inputs.hid_protocols.sayo_v2 import SayoV2Adapter
+from he2midi.core.inputs.hid_transport import HidDeviceInfo
 from he2midi.core.inputs.manager import DeviceManager
-from he2midi.core.midi import MockMidiOut
 
 try:
+    from tests.fakes import FakeHidHandle, FakeHidTransport, MockMidiOut
     from tests.hid_fixture_harness import FakeGamepadPoller, VirtualClock, load_hid_fixture
+    from tests.protocol_builders import build_sayo_v2_reply_packet
 except ImportError:  # pragma: no cover
+    from fakes import FakeHidHandle, FakeHidTransport, MockMidiOut  # type: ignore[no-redef]
     from hid_fixture_harness import FakeGamepadPoller, VirtualClock, load_hid_fixture  # type: ignore[no-redef]
+    from protocol_builders import build_sayo_v2_reply_packet  # type: ignore[no-redef]
 
 SAYO_FIXTURE_PATH = Path(__file__).parent / "fixtures" / "hid" / "sayo_o3c.jsonl"
 
@@ -66,6 +69,9 @@ class _DummyPushAdapter(HidProtocolAdapter):
             is_precalibrated=True,
             raw_unit="u8",
         )
+
+    def initialize(self, handle) -> None:
+        handle.set_nonblocking(True)
 
     def parse_input_report(
         self,
@@ -149,11 +155,12 @@ class TestSayoV2Adapter(unittest.TestCase):
         handle = FakeHidHandle(
             on_write=lambda pkt: [build_sayo_v2_reply_packet(pkt[7], travel_um=1975, max_travel_um=3950)]
         )
-        samples = adapter.poll_once(handle, "hid:8089:0009:SN1", watched_keys={"vendor:sayo:2"}, timestamp=1.0)
+        result = adapter.poll_once(handle, "hid:8089:0009:SN1", watched_keys={"vendor:sayo:2"}, timestamp=1.0)
+        self.assertTrue(result.responded)
         self.assertEqual(len(handle.written), 1)
         self.assertEqual(handle.written[0][7], 2)
-        self.assertEqual(len(samples), 1)
-        self.assertEqual(samples[0].key_id, "vendor:sayo:2")
+        self.assertEqual(len(result.samples), 1)
+        self.assertEqual(result.samples[0].key_id, "vendor:sayo:2")
 
 
 class TestSayoFixtureReplayIntegration(unittest.TestCase):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
-from typing import Callable, Sequence
+from typing import Callable, Iterable, Sequence
 
 from ..config import BackendConfig
 from .base import (
@@ -21,6 +21,55 @@ from .base import (
 from .gamepad_win import GamepadWinBackend
 from .hid_backend import HidBackend
 from .wooting_sdk import WootingSdkBackend
+
+
+_HEALTHY_STATUSES = (DeviceStatus.READY, DeviceStatus.POLLING_STOCK_WARNING)
+_OPENABLE_STATUSES = (
+    DeviceStatus.READY,
+    DeviceStatus.POLLING_STOCK_WARNING,
+    DeviceStatus.NEEDS_VENDOR_SOFTWARE,
+)
+
+
+def _stop_sessions_quietly(sessions: Iterable[DeviceSession]) -> None:
+    for session in sessions:
+        try:
+            session.stop()
+        except Exception:
+            pass
+
+
+def _discover_safe(backend: AnalogInputBackend) -> list[InputDeviceDescriptor]:
+    try:
+        return backend.discover()
+    except Exception:
+        return []
+
+
+def _is_tier2_suppressed(
+    backend: AnalogInputBackend,
+    desc: InputDeviceDescriptor,
+    healthy_tier1_vid_pids: set[tuple[int, int]],
+) -> bool:
+    return (
+        backend.tier == 2
+        and bool(desc.vendor_id)
+        and bool(desc.product_id)
+        and (desc.vendor_id, desc.product_id) in healthy_tier1_vid_pids
+    )
+
+
+def _parse_device_vid_pid(device_id: str) -> tuple[int, int] | None:
+    parts = device_id.partition("#")[0].split(":")
+    if len(parts) >= 3 and parts[0] in ("hid", "wooting_sdk"):
+        try:
+            vid = int(parts[1], 16)
+            pid = int(parts[2], 16)
+            if vid and pid:
+                return (vid, pid)
+        except ValueError:
+            return None
+    return None
 
 
 class DeviceManager:
@@ -40,6 +89,7 @@ class DeviceManager:
         self._clock = clock
 
         self._lock = threading.Lock()
+        self._closed: bool = False
         self._descriptors: dict[str, InputDeviceDescriptor] = {}
         self._sessions: dict[str, DeviceSession] = {}
         self._samples: dict[tuple[str, str], AnalogSample] = {}
@@ -68,51 +118,87 @@ class DeviceManager:
             if callback in self._status_listeners:
                 self._status_listeners.remove(callback)
 
+    def _record_discovered_descriptor(self, desc: InputDeviceDescriptor) -> None:
+        with self._lock:
+            existing_sess = self._sessions.get(desc.device_id)
+            if existing_sess is not None and getattr(existing_sess, "is_running", True):
+                self._descriptors[desc.device_id] = existing_sess.descriptor
+            else:
+                self._descriptors[desc.device_id] = desc
+                self._statuses[desc.device_id] = (desc.status, desc.status_message)
+
+    def _close_suppressed_tier2_sessions(
+        self,
+        healthy_tier1_vid_pids: set[tuple[int, int]],
+    ) -> None:
+        if not healthy_tier1_vid_pids:
+            return
+        to_close: list[DeviceSession] = []
+        with self._lock:
+            candidate_ids = set(self._sessions.keys()) | set(self._descriptors.keys())
+            for did in candidate_ids:
+                sess = self._sessions.get(did)
+                desc = self._descriptors.get(did) or (sess.descriptor if sess is not None else None)
+                if desc is None:
+                    continue
+                backend = self._backend_by_name.get(desc.backend)
+                if backend is not None and _is_tier2_suppressed(backend, desc, healthy_tier1_vid_pids):
+                    popped = self._sessions.pop(did, None)
+                    if popped is not None:
+                        to_close.append(popped)
+                    self._descriptors.pop(did, None)
+                    self._statuses.pop(did, None)
+                    for k in [k for k in self._samples if k[0] == did]:
+                        self._samples.pop(k, None)
+        _stop_sessions_quietly(to_close)
+
+    def _prune_stale_descriptors(
+        self,
+        discovered_ids: set[str],
+        queried_backends: set[str] | None = None,
+    ) -> None:
+        with self._lock:
+            stale_ids = [
+                did
+                for did, desc in self._descriptors.items()
+                if did not in discovered_ids
+                and did not in self._sessions
+                and (queried_backends is None or desc.backend in queried_backends)
+            ]
+            for did in stale_ids:
+                self._descriptors.pop(did, None)
+                self._statuses.pop(did, None)
+
     def discover_all(self) -> list[InputDeviceDescriptor]:
         """Enumerate devices across all enabled tiers in priority order (Tier 1 -> Tier 2 -> Tier 3)."""
         discovered: list[InputDeviceDescriptor] = []
-        tier1_vid_pids: set[tuple[int, int]] = set()
+        healthy_tier1_vid_pids: set[tuple[int, int]] = set()
 
         for backend in self._backends:
-            try:
-                entries = backend.discover()
-            except Exception:
-                continue
-
-            for desc in entries:
-                # Tier 2 (optional Wooting SDK) deduplication against Tier 1 Direct HID adapters
+            for desc in _discover_safe(backend):
+                # Tier 2 (optional Wooting SDK) deduplication against healthy Tier 1 Direct HID adapters
                 if (
                     backend.tier == 1
                     and desc.protocol_id != "diagnostic"
                     and desc.vendor_id
                     and desc.product_id
                 ):
-                    tier1_vid_pids.add((desc.vendor_id, desc.product_id))
-                elif (
-                    backend.tier == 2
-                    and desc.vendor_id
-                    and desc.product_id
-                    and (desc.vendor_id, desc.product_id) in tier1_vid_pids
-                ):
+                    with self._lock:
+                        eff_status = (
+                            self._statuses[desc.device_id][0]
+                            if desc.device_id in self._sessions and desc.device_id in self._statuses
+                            else desc.status
+                        )
+                    if eff_status in _HEALTHY_STATUSES:
+                        healthy_tier1_vid_pids.add((desc.vendor_id, desc.product_id))
+                elif _is_tier2_suppressed(backend, desc, healthy_tier1_vid_pids):
                     continue
 
                 discovered.append(desc)
-                with self._lock:
-                    self._descriptors[desc.device_id] = desc
-                    if desc.device_id not in self._sessions:
-                        self._statuses[desc.device_id] = (desc.status, desc.status_message)
+                self._record_discovered_descriptor(desc)
 
-        discovered_ids = {d.device_id for d in discovered}
-        with self._lock:
-            stale_ids = [
-                did
-                for did in self._descriptors
-                if did not in discovered_ids and did not in self._sessions
-            ]
-            for did in stale_ids:
-                self._descriptors.pop(did, None)
-                self._statuses.pop(did, None)
-
+        self._close_suppressed_tier2_sessions(healthy_tier1_vid_pids)
+        self._prune_stale_descriptors({d.device_id for d in discovered})
         return discovered
 
     def reset_unhealthy_sessions(self) -> None:
@@ -124,14 +210,16 @@ class DeviceManager:
                 sess = self._sessions[did]
                 if (
                     not getattr(sess, "is_running", True)
-                    or st in (DeviceStatus.BUSY_IN_USE, DeviceStatus.ERROR, DeviceStatus.DISCONNECTED)
+                    or st
+                    in (
+                        DeviceStatus.BUSY_IN_USE,
+                        DeviceStatus.ERROR,
+                        DeviceStatus.DISCONNECTED,
+                        DeviceStatus.PERMISSION_DENIED,
+                    )
                 ):
                     to_close.append(self._sessions.pop(did))
-        for session in to_close:
-            try:
-                session.stop()
-            except Exception:
-                pass
+        _stop_sessions_quietly(to_close)
 
     def get_backend_tier(self, backend_name: str) -> int:
         backend = self._backend_by_name.get(backend_name)
@@ -147,6 +235,8 @@ class DeviceManager:
     ) -> DeviceSession | None:
         """Open and start a DeviceSession for the given descriptor."""
         with self._lock:
+            if self._closed:
+                return None
             existing = self._sessions.get(descriptor.device_id)
             if existing is not None:
                 is_running = getattr(existing, "is_running", True)
@@ -184,40 +274,101 @@ class DeviceManager:
         effective_status = getattr(session, "status", effective_desc.status)
         effective_msg = getattr(session, "status_message", effective_desc.status_message)
         with self._lock:
-            self._descriptors[descriptor.device_id] = effective_desc
-            self._sessions[descriptor.device_id] = session
-            self._statuses[descriptor.device_id] = (effective_status, effective_msg)
+            if self._closed:
+                should_stop = True
+            else:
+                should_stop = False
+                self._descriptors[descriptor.device_id] = effective_desc
+                self._sessions[descriptor.device_id] = session
+                self._statuses[descriptor.device_id] = (effective_status, effective_msg)
+        if should_stop:
+            _stop_sessions_quietly((session,))
+            return None
         return session
 
-    def open_all_ready(self, start_thread: bool = True) -> list[InputDeviceDescriptor]:
-        """Discover and open all currently ready (or stock-polled) devices."""
-        discovered = self.discover_all()
+    def open_all_ready(
+        self,
+        start_thread: bool = True,
+        *,
+        probe_tier2: bool = False,
+    ) -> list[InputDeviceDescriptor]:
+        """Discover and open ready/openable devices tier by tier with lazy Tier 2 fallback.
+
+        Tier 1 is discovered and opened first. Tier 2 (optional Wooting SDK) is skipped when
+        Tier 1 already opened at least one healthy device with no failed/degraded Tier 1 devices,
+        unless ``probe_tier2=True``. Non-diagnostic ``NEEDS_VENDOR_SOFTWARE`` descriptors (e.g.
+        Razer when Synapse process detection returns a false negative) are still opened so real
+        analog packets can auto-promote the session to ``READY``.
+        """
+        if self._closed:
+            return []
         opened: list[InputDeviceDescriptor] = []
-        for desc in discovered:
-            if desc.status in (DeviceStatus.READY, DeviceStatus.POLLING_STOCK_WARNING):
-                session = self.open_device(desc, start_thread=start_thread)
-                if session is not None:
-                    opened.append(session.descriptor)
+        discovered_ids: set[str] = set()
+        queried_backends: set[str] = set()
+        healthy_tier1_vid_pids: set[tuple[int, int]] = set()
+        healthy_tier1_count = 0
+        has_degraded_tier1 = False
+
+        # Pass 1: Tier 1 Direct HID backends
+        for backend in self._backends:
+            if backend.tier != 1:
+                continue
+            queried_backends.add(backend.name)
+            for desc in _discover_safe(backend):
+                discovered_ids.add(desc.device_id)
+                self._record_discovered_descriptor(desc)
+                if desc.protocol_id == "diagnostic":
+                    continue
+                if desc.status in _OPENABLE_STATUSES:
+                    session = self.open_device(desc, start_thread=start_thread)
+                    eff_status = getattr(session, "status", session.descriptor.status) if session else None
+                    if session is not None:
+                        opened.append(session.descriptor)
+                    if eff_status in _HEALTHY_STATUSES:
+                        healthy_tier1_count += 1
+                        if desc.vendor_id and desc.product_id:
+                            healthy_tier1_vid_pids.add((desc.vendor_id, desc.product_id))
+                    else:
+                        has_degraded_tier1 = True
+                elif desc.status not in _HEALTHY_STATUSES:
+                    has_degraded_tier1 = True
+
+        # Stop and remove any running Tier 2 sessions superseded by recovered Tier 1 devices
+        self._close_suppressed_tier2_sessions(healthy_tier1_vid_pids)
+        if self._closed:
+            return opened
+
+        # Pass 2: Tier 2 (optional SDK) & Tier 3+ (Gamepads)
+        skip_tier2 = (not probe_tier2) and (healthy_tier1_count > 0) and (not has_degraded_tier1)
+        for backend in self._backends:
+            if backend.tier == 1 or (backend.tier == 2 and skip_tier2):
+                continue
+            queried_backends.add(backend.name)
+            for desc in _discover_safe(backend):
+                if _is_tier2_suppressed(backend, desc, healthy_tier1_vid_pids):
+                    continue
+                discovered_ids.add(desc.device_id)
+                self._record_discovered_descriptor(desc)
+                if desc.protocol_id != "diagnostic" and desc.status in _OPENABLE_STATUSES:
+                    session = self.open_device(desc, start_thread=start_thread)
+                    if session is not None:
+                        opened.append(session.descriptor)
+
+        self._prune_stale_descriptors(discovered_ids, queried_backends=queried_backends)
         return opened
 
     def close_device(self, device_id: str) -> None:
         with self._lock:
             session = self._sessions.pop(device_id, None)
         if session is not None:
-            try:
-                session.stop()
-            except Exception:
-                pass
+            _stop_sessions_quietly((session,))
 
     def close_all(self) -> None:
         with self._lock:
+            self._closed = True
             sessions = list(self._sessions.values())
             self._sessions.clear()
-        for session in sessions:
-            try:
-                session.stop()
-            except Exception:
-                pass
+        _stop_sessions_quietly(sessions)
         for backend in self._backends:
             close_fn = getattr(backend, "close", None)
             if callable(close_fn):
@@ -291,16 +442,37 @@ class DeviceManager:
         key_id: str,
         backend: str = "",
         protocol_id: str = "",
+        vendor_id: int | None = None,
+        product_id: int | None = None,
     ) -> AnalogSample | None:
-        """Resolve latest sample for a binding, supporting migrated configs with empty device_id."""
+        """Resolve latest sample for a binding, supporting migrated configs and Tier 2 fallback."""
         with self._lock:
+            tier1_healthy = False
+            if device_id:
+                sess = self._sessions.get(device_id)
+                st = self._statuses.get(device_id, (DeviceStatus.READY, ""))[0]
+                if sess is not None and getattr(sess, "is_running", True) and st in _HEALTHY_STATUSES:
+                    tier1_healthy = True
+
             if device_id and key_id:
                 exact = self._samples.get((device_id, key_id))
                 if exact is not None:
-                    return exact
+                    st = self._statuses.get(device_id, (DeviceStatus.READY, ""))[0]
+                    if st in _HEALTHY_STATUSES:
+                        return exact
 
             if not key_id:
                 return None
+
+            target_vp: tuple[int, int] | None = None
+            if vendor_id and product_id:
+                target_vp = (int(vendor_id), int(product_id))
+            elif device_id:
+                bound_desc = self._descriptors.get(device_id)
+                if bound_desc is not None and bound_desc.vendor_id and bound_desc.product_id:
+                    target_vp = (bound_desc.vendor_id, bound_desc.product_id)
+                else:
+                    target_vp = _parse_device_vid_pid(device_id)
 
             best: AnalogSample | None = None
             best_rank = 999
@@ -308,12 +480,25 @@ class DeviceManager:
                 if kid != key_id:
                     continue
                 desc = self._descriptors.get(did)
-                if protocol_id and desc is not None and desc.protocol_id != protocol_id:
-                    continue
-                if backend and backend != "auto" and desc is not None and desc.backend != backend:
-                    continue
                 b_obj = self._backend_by_name.get(desc.backend) if desc else None
                 rank = b_obj.tier if b_obj is not None else 50
+                st = self._statuses.get(
+                    did,
+                    (desc.status if desc is not None else DeviceStatus.READY, ""),
+                )[0]
+                is_tier2_fallback = (
+                    not tier1_healthy
+                    and target_vp is not None
+                    and rank == 2
+                    and desc is not None
+                    and (desc.vendor_id, desc.product_id) == target_vp
+                    and st in _HEALTHY_STATUSES
+                )
+                if not is_tier2_fallback:
+                    if protocol_id and desc is not None and desc.protocol_id != protocol_id:
+                        continue
+                    if backend and backend != "auto" and desc is not None and desc.backend != backend:
+                        continue
                 if rank < best_rank:
                     best_rank = rank
                     best = sample
@@ -335,6 +520,9 @@ class DeviceManager:
     def _handle_status(self, device_id: str, status: DeviceStatus, message: str) -> None:
         with self._lock:
             self._statuses[device_id] = (status, message)
+            sess = self._sessions.get(device_id)
+            if sess is not None:
+                self._descriptors[device_id] = sess.descriptor
             if status == DeviceStatus.DISCONNECTED:
                 self._sessions.pop(device_id, None)
                 # Remove stale samples from the disconnected device

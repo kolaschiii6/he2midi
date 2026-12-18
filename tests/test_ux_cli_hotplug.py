@@ -32,10 +32,8 @@ from he2midi.core.engine import SMART_BIND_AUTO_LOCK_DELTA, EngineSnapshot, Midi
 from he2midi.core.inputs.base import DeviceStatus, InputDeviceDescriptor, TransportMode
 from he2midi.core.inputs.hardware_db import KEYCHRON_CUSTOM_FW_URL
 from he2midi.core.inputs.hid_backend import HidBackend
-from he2midi.core.inputs.hid_protocols.wooting import build_wooting_v2_report
-from he2midi.core.inputs.hid_transport import FakeHidHandle, FakeHidTransport, HidDeviceInfo
+from he2midi.core.inputs.hid_transport import HidDeviceInfo
 from he2midi.core.inputs.manager import DeviceManager
-from he2midi.core.midi import MockMidiOut
 from he2midi.gui.tray import (
     DBT_DEVICEARRIVAL,
     DBT_DEVICEREMOVECOMPLETE,
@@ -48,9 +46,13 @@ from he2midi.gui.tray import (
 )
 
 try:
+    from tests.fakes import FakeHidHandle, FakeHidTransport, MockMidiOut
     from tests.hid_fixture_harness import VirtualClock, load_hid_fixture
+    from tests.protocol_builders import build_wooting_v2_report
 except ImportError:  # pragma: no cover
+    from fakes import FakeHidHandle, FakeHidTransport, MockMidiOut  # type: ignore[no-redef]
     from hid_fixture_harness import VirtualClock, load_hid_fixture  # type: ignore[no-redef]
+    from protocol_builders import build_wooting_v2_report  # type: ignore[no-redef]
 
 
 def _make_wooting_v2_info(

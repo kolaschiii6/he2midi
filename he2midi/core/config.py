@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
+import time
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -336,15 +338,47 @@ class AppConfig:
         target.parent.mkdir(parents=True, exist_ok=True)
 
         # If loaded via legacy migration, preserve a backup of the original file once
-        if self._migrated_from_version is not None and self._legacy_raw_json is not None:
+        migrated_backup = (
+            self._migrated_from_version is not None and self._legacy_raw_json is not None
+        )
+        if migrated_backup:
             backup = target.with_name(f"{target.stem}.v{self._migrated_from_version}.bak{target.suffix}")
             if not backup.exists():
-                backup.write_text(self._legacy_raw_json, encoding="utf-8")
+                backup.write_text(self._legacy_raw_json or "", encoding="utf-8")
+
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                json.dump(self.to_dict(), fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, target)
+                    break
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) not in (5, 32) or attempt == 4:
+                        raise
+                    time.sleep(0.015)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        if migrated_backup:
             self._migrated_from_version = None
             self._legacy_raw_json = None
-
-        with target.open("w", encoding="utf-8") as f:
-            json.dump(self.to_dict(), f, indent=2)
         return target
 
     @classmethod
@@ -433,29 +467,3 @@ class AppConfig:
             return cfg, True
         except Exception:
             return cls(), False
-
-
-# Transitional helper for Milestone 2.1 legacy engine channel index mapping
-def legacy_channel_index_from_source(source: DeviceBindingRef) -> int:
-    """Derive a legacy integer channel_index from a v3 DeviceBindingRef."""
-    key_id = source.key_id
-    if key_id.startswith("vendor:sayo:"):
-        try:
-            return int(key_id.split(":")[-1])
-        except ValueError:
-            return 0
-    if key_id.startswith("gamepad:xinput:"):
-        parts = key_id.split(":")
-        if len(parts) == 4 and parts[3] in _XINPUT_AXES:
-            try:
-                return int(parts[2]) * 6 + _XINPUT_AXES.index(parts[3])
-            except ValueError:
-                return 0
-    if key_id.startswith("gamepad:dinput:"):
-        parts = key_id.split(":")
-        if len(parts) == 4 and parts[3] in _DINPUT_AXES:
-            try:
-                return 100 + int(parts[2]) * 6 + _DINPUT_AXES.index(parts[3])
-            except ValueError:
-                return 0
-    return 0

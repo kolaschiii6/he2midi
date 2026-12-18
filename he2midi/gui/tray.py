@@ -201,8 +201,9 @@ if sys.platform == "win32":
     user32.PostMessageW.restype = wintypes.BOOL
     user32.DestroyWindow.argtypes = [wintypes.HWND]
     user32.DestroyWindow.restype = wintypes.BOOL
+    user32.CreatePopupMenu.argtypes = []
     user32.CreatePopupMenu.restype = wintypes.HMENU
-    user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT, wintypes.LPCWSTR]
+    user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.WPARAM, wintypes.LPCWSTR]
     user32.AppendMenuW.restype = wintypes.BOOL
     user32.DestroyMenu.argtypes = [wintypes.HMENU]
     user32.DestroyMenu.restype = wintypes.BOOL
@@ -215,6 +216,14 @@ if sys.platform == "win32":
         ctypes.c_int, wintypes.HWND, wintypes.LPVOID,
     ]
     user32.TrackPopupMenu.restype = wintypes.BOOL
+    user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.GetMessageW.restype = wintypes.BOOL
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.TranslateMessage.restype = wintypes.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.restype = LRESULT
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.PostQuitMessage.restype = None
     user32.RegisterDeviceNotificationW.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD]
     user32.RegisterDeviceNotificationW.restype = wintypes.HANDLE
     user32.UnregisterDeviceNotification.argtypes = [wintypes.HANDLE]

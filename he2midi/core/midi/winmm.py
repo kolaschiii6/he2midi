@@ -93,21 +93,7 @@ class WinMMMidiOut(MidiOutputBackend):
         if not _IS_WINDOWS or _winmm is None or _HMIDIOUT is None:
             raise RuntimeError("WinMMMidiOut is only supported on Windows.")
 
-        ports = self.list_ports()
-        target: MidiPortInfo | None = None
-        for p in ports:
-            if p.port_id == port_id_or_name or p.name == port_id_or_name:
-                target = p
-                break
-        if target is None:
-            low = port_id_or_name.lower()
-            for p in ports:
-                if low in p.name.lower():
-                    target = p
-                    break
-        if target is None:
-            raise RuntimeError(f"MIDI output port not found: {port_id_or_name!r}")
-
+        target = self._resolve_port(port_id_or_name)
         port_idx = int(target.port_id)
         self.close()
         handle = _HMIDIOUT()

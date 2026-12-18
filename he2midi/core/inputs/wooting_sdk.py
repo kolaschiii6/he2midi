@@ -181,6 +181,16 @@ def _is_inside_bundle_dir(path: Path) -> bool:
         return False
 
 
+_SDK_LIB_NAMES: dict[str, str] = {
+    "win32": "wooting_analog_wrapper.dll",
+    "darwin": "libwooting_analog_wrapper.dylib",
+}
+
+
+def _sdk_lib_name(plat: str) -> str:
+    return _SDK_LIB_NAMES.get(plat, "libwooting_analog_wrapper.so")
+
+
 def default_sdk_search_paths(
     *,
     target_platform: str | None = None,
@@ -189,55 +199,33 @@ def default_sdk_search_paths(
     """Return host-installed candidate paths for wooting_analog_wrapper (never bundled paths)."""
     plat = target_platform if target_platform is not None else sys.platform
     env_map = env if env is not None else dict(os.environ)
+    lib_name = _sdk_lib_name(plat)
     candidates: list[Path] = []
 
     override = (env_map.get("WOOTING_ANALOG_SDK_PATH") or "").strip()
     if override:
         override_path = Path(override)
-        if override_path.is_dir():
-            lib_name = (
-                "wooting_analog_wrapper.dll"
-                if plat == "win32"
-                else (
-                    "libwooting_analog_wrapper.dylib"
-                    if plat == "darwin"
-                    else "libwooting_analog_wrapper.so"
-                )
-            )
-            candidates.append(override_path / lib_name)
-        else:
-            candidates.append(override_path)
+        candidates.append(override_path / lib_name if override_path.is_dir() else override_path)
 
     if plat == "win32":
-        program_files = env_map.get("ProgramFiles") or r"C:\Program Files"
-        system_root = env_map.get("SystemRoot") or r"C:\Windows"
+        program_files = Path(env_map.get("ProgramFiles") or r"C:\Program Files")
+        system_root = Path(env_map.get("SystemRoot") or r"C:\Windows")
         local_appdata = env_map.get("LOCALAPPDATA") or ""
-
-        candidates.append(Path(program_files) / "WootingAnalogPlugins" / "wooting_analog_wrapper.dll")
-        candidates.append(Path(program_files) / "wooting-analog-sdk" / "wooting_analog_wrapper.dll")
+        dirs = [program_files / "WootingAnalogPlugins", program_files / "wooting-analog-sdk"]
         if local_appdata:
-            candidates.append(Path(local_appdata) / "Programs" / "WootingAnalogPlugins" / "wooting_analog_wrapper.dll")
-        candidates.append(Path(system_root) / "System32" / "wooting_analog_wrapper.dll")
+            dirs.append(Path(local_appdata) / "Programs" / "WootingAnalogPlugins")
+        dirs.append(system_root / "System32")
     elif plat == "darwin":
-        home = Path.home()
-        candidates.extend(
-            [
-                Path("/usr/local/lib/libwooting_analog_wrapper.dylib"),
-                Path("/opt/homebrew/lib/libwooting_analog_wrapper.dylib"),
-                Path("/Library/Application Support/WootingAnalogPlugins/libwooting_analog_wrapper.dylib"),
-                home / "Library" / "Application Support" / "WootingAnalogPlugins" / "libwooting_analog_wrapper.dylib",
-            ]
-        )
+        dirs = [
+            Path("/usr/local/lib"),
+            Path("/opt/homebrew/lib"),
+            Path("/Library/Application Support/WootingAnalogPlugins"),
+            Path.home() / "Library" / "Application Support" / "WootingAnalogPlugins",
+        ]
     else:
-        home = Path.home()
-        candidates.extend(
-            [
-                Path("/usr/local/lib/libwooting_analog_wrapper.so"),
-                Path("/usr/lib/libwooting_analog_wrapper.so"),
-                Path("/usr/lib64/libwooting_analog_wrapper.so"),
-                home / ".local" / "lib" / "libwooting_analog_wrapper.so",
-            ]
-        )
+        dirs = [Path("/usr/local/lib"), Path("/usr/lib"), Path("/usr/lib64"), Path.home() / ".local" / "lib"]
+
+    candidates.extend(d / lib_name for d in dirs)
 
     # Deduplicate preserving order and exclude any bundled PyInstaller directory
     seen: set[str] = set()
@@ -341,36 +329,23 @@ class CtypesWootingSdkClient:
             )
 
         # Configure C ABI signatures explicitly to prevent ctypes type corruption
-        lib.wooting_analog_initialise.argtypes = []
-        lib.wooting_analog_initialise.restype = ctypes.c_int
-
-        lib.wooting_analog_uninitialise.argtypes = []
-        lib.wooting_analog_uninitialise.restype = ctypes.c_int
-
-        lib.wooting_analog_set_keycode_mode.argtypes = [ctypes.c_int]
-        lib.wooting_analog_set_keycode_mode.restype = ctypes.c_int
-
-        lib.wooting_analog_get_connected_devices_info.argtypes = [
-            ctypes.POINTER(ctypes.POINTER(_WootingAnalogDeviceInfoFFI)),
-            ctypes.c_uint,
+        dev_info_pp = ctypes.POINTER(ctypes.POINTER(_WootingAnalogDeviceInfoFFI))
+        signatures: list[tuple[str, list[Any], Any]] = [
+            ("wooting_analog_initialise", [], ctypes.c_int),
+            ("wooting_analog_uninitialise", [], ctypes.c_int),
+            ("wooting_analog_set_keycode_mode", [ctypes.c_int], ctypes.c_int),
+            ("wooting_analog_get_connected_devices_info", [dev_info_pp, ctypes.c_uint], ctypes.c_int),
         ]
-        lib.wooting_analog_get_connected_devices_info.restype = ctypes.c_int
-
+        buf_args: list[Any] = [ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_float), ctypes.c_uint]
         if has_dev_buf:
-            lib.wooting_analog_read_full_buffer_device.argtypes = [
-                ctypes.POINTER(ctypes.c_uint16),
-                ctypes.POINTER(ctypes.c_float),
-                ctypes.c_uint,
-                ctypes.c_uint64,
-            ]
-            lib.wooting_analog_read_full_buffer_device.restype = ctypes.c_int
+            signatures.append(("wooting_analog_read_full_buffer_device", [*buf_args, ctypes.c_uint64], ctypes.c_int))
         else:
-            lib.wooting_analog_read_full_buffer.argtypes = [
-                ctypes.POINTER(ctypes.c_uint16),
-                ctypes.POINTER(ctypes.c_float),
-                ctypes.c_uint,
-            ]
-            lib.wooting_analog_read_full_buffer.restype = ctypes.c_int
+            signatures.append(("wooting_analog_read_full_buffer", buf_args, ctypes.c_int))
+
+        for sym, argtypes, restype in signatures:
+            fn = getattr(lib, sym)
+            fn.argtypes = argtypes
+            fn.restype = restype
 
         self._lib = lib
         self._library_path = str(lib_path)
@@ -495,78 +470,6 @@ class CtypesWootingSdkClient:
             return readings
 
 
-class FakeWootingSdkClient:
-    """Deterministic in-memory Wooting SDK client for hardware-free unit & integration tests."""
-
-    def __init__(
-        self,
-        devices: Sequence[WootingSdkDeviceInfo] | None = None,
-        *,
-        library_path: str = "C:/Program Files/WootingAnalogPlugins/wooting_analog_wrapper.dll",
-        init_error: WootingSdkError | None = None,
-    ) -> None:
-        self._devices: list[WootingSdkDeviceInfo] = list(devices or [])
-        self._library_path = library_path
-        self._init_error = init_error
-        self._initialised = False
-        self._buffers: dict[int, list[dict[int, float] | Exception]] = {}
-        self._current_state: dict[int, dict[int, float]] = {}
-        self.init_calls = 0
-        self.uninit_calls = 0
-
-    @property
-    def library_path(self) -> str:
-        return self._library_path
-
-    @property
-    def is_initialised(self) -> bool:
-        return self._initialised
-
-    def set_devices(self, devices: Sequence[WootingSdkDeviceInfo]) -> None:
-        self._devices = list(devices)
-
-    def push_frame(self, device_id: int, readings: dict[int, float]) -> None:
-        self._buffers.setdefault(device_id, []).append(dict(readings))
-
-    def push_error(self, device_id: int, exc: Exception) -> None:
-        self._buffers.setdefault(device_id, []).append(exc)
-
-    def set_state(self, device_id: int, readings: dict[int, float]) -> None:
-        self._current_state[device_id] = dict(readings)
-
-    def initialise(self) -> int:
-        self.init_calls += 1
-        if self._init_error is not None:
-            raise self._init_error
-        self._initialised = True
-        return len(self._devices)
-
-    def uninitialise(self) -> None:
-        self.uninit_calls += 1
-        self._initialised = False
-
-    def get_connected_devices(self) -> list[WootingSdkDeviceInfo]:
-        if not self._initialised:
-            return []
-        return list(self._devices)
-
-    def read_full_buffer_device(self, device_id: int, max_keys: int = 64) -> dict[int, float]:
-        if not self._initialised:
-            raise WootingSdkError(
-                "SDK uninitialised",
-                code=WOOTING_RESULT_UNINITIALIZED,
-                status=DeviceStatus.DISCONNECTED,
-            )
-        queue = self._buffers.get(device_id)
-        if queue:
-            nxt = queue.pop(0)
-            if isinstance(nxt, Exception):
-                raise nxt
-            self._current_state[device_id] = dict(nxt)
-            return dict(nxt)
-        return dict(self._current_state.get(device_id, {}))
-
-
 class WootingSdkSession(DeviceSession):
     """Isolated polling session for one device exposed by the optional Tier 2 Wooting SDK."""
 
@@ -650,6 +553,14 @@ class WootingSdkSession(DeviceSession):
         """Perform one deterministic poll against the Wooting SDK buffer."""
         if not self._running:
             return []
+
+        with self._lock:
+            watched = None if self._watched_keys is None else set(self._watched_keys)
+
+        # Empty watched set means no bindings are listening to this device right now
+        if watched is not None and len(watched) == 0:
+            return []
+
         ts = self._clock() if now is None else float(now)
 
         try:
@@ -661,15 +572,10 @@ class WootingSdkSession(DeviceSession):
             self._emit_safe_release_and_disconnect(ts, DeviceStatus.DISCONNECTED, str(exc))
             return []
 
-        with self._lock:
-            watched = None if self._watched_keys is None else set(self._watched_keys)
-
         current_by_key: dict[str, AnalogSample] = {}
         for hid_code, value in readings.items():
             key_id = analogsense_scancode_to_key_id(hid_code)
-            if key_id is None:
-                continue
-            if watched is not None and len(watched) > 0 and key_id not in watched:
+            if key_id is None or (watched is not None and key_id not in watched):
                 continue
             clamped = max(0.0, min(1.0, float(value)))
             if clamped <= 0.0:
@@ -683,24 +589,19 @@ class WootingSdkSession(DeviceSession):
                 timestamp=ts,
             )
 
-        samples = list(current_by_key.values())
         current_keys = set(current_by_key.keys())
-        for released_key in sorted(self._active_keys - current_keys):
-            samples.append(
-                AnalogSample(
-                    device_id=self._descriptor.device_id,
-                    key_id=released_key,
-                    normalized=0.0,
-                    raw_value=0.0,
-                    raw_unit="norm",
-                    timestamp=ts,
-                )
-            )
+        samples = list(current_by_key.values()) + self._zero_samples(self._active_keys - current_keys, ts)
         self._active_keys = current_keys
 
         if samples and self._on_samples is not None:
             self._on_samples(samples)
         return samples
+
+    def _zero_samples(self, key_ids: set[str], ts: float) -> list[AnalogSample]:
+        return [
+            AnalogSample(self._descriptor.device_id, kid, 0.0, 0.0, "norm", ts)
+            for kid in sorted(key_ids)
+        ]
 
     def _emit_safe_release_and_disconnect(
         self,
@@ -709,18 +610,7 @@ class WootingSdkSession(DeviceSession):
         message: str,
     ) -> None:
         if self._active_keys and self._on_samples is not None:
-            releases = [
-                AnalogSample(
-                    device_id=self._descriptor.device_id,
-                    key_id=kid,
-                    normalized=0.0,
-                    raw_value=0.0,
-                    raw_unit="norm",
-                    timestamp=ts,
-                )
-                for kid in sorted(self._active_keys)
-            ]
-            self._on_samples(releases)
+            self._on_samples(self._zero_samples(self._active_keys, ts))
         self._active_keys.clear()
         self._running = False
         self._status = status
@@ -795,10 +685,6 @@ class WootingSdkBackend(AnalogInputBackend):
             self._available = True
             self._last_error = ""
             return True
-        except WootingSdkError as exc:
-            self._available = False
-            self._last_error = str(exc)
-            return False
         except Exception as exc:
             self._available = False
             self._last_error = str(exc)
@@ -860,3 +746,4 @@ class WootingSdkBackend(AnalogInputBackend):
     def close(self) -> None:
         self._client.uninitialise()
         self._available = False
+        self._probed = False

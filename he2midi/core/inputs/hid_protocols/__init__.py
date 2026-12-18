@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .base import HidProtocolAdapter
+from .base import HidProtocolAdapter, PollResult
 from .drunkdeer import DrunkDeerAdapter
 from .keychron import KeychronAdapter
 from .madlions import MadlionsAdapter
@@ -31,6 +31,7 @@ __all__ = [
     "KeychronAdapter",
     "MadlionsAdapter",
     "NuPhyAdapter",
+    "PollResult",
     "RazerHidAdapter",
     "SayoV2Adapter",
     "WootingV1Adapter",
