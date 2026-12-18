@@ -55,6 +55,18 @@ class MidiOutputBackend(ABC):
     def send_cc(self, channel: int, cc_number: int, value: int) -> None:
         """Send MIDI Control Change (channel 1-16, cc 0-127, value 0-127)."""
 
+    def _resolve_port(self, port_id_or_name: str) -> MidiPortInfo:
+        """Resolve an output port by exact port_id, exact name, or case-insensitive substring."""
+        ports = self.list_ports()
+        for p in ports:
+            if p.port_id == port_id_or_name or p.name == port_id_or_name:
+                return p
+        low = port_id_or_name.lower()
+        for p in ports:
+            if low in p.name.lower():
+                return p
+        raise RuntimeError(f"MIDI output port not found: {port_id_or_name!r}")
+
     def find_preferred_port(self, preferred_name: str = "") -> MidiPortInfo | None:
         """Find preferred port by name, or auto-select a loopMIDI / he2midi port."""
         ports = self.list_ports()

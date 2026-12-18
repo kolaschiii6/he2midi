@@ -1,14 +1,33 @@
-"""Focused regression tests for Post-Phase 2 Hardening (Phases A-C)."""
+"""Focused regression tests."""
 
 from __future__ import annotations
 
+import ast
+from contextlib import redirect_stdout
+import ctypes
 import errno
+import io
+import json
+import os
 from pathlib import Path
+import queue
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import main as app_main
+from he2midi.cli import run_capture_command
+from he2midi.core.config import (
+    AppConfig,
+    BindingConfig,
+    DeviceBindingRef,
+    DspConfig,
+    MidiTargetConfig,
+)
+from he2midi.core.engine import SMART_BIND_AUTO_LOCK_DELTA, MidiEngine
 from he2midi.core.inputs.base import DeviceBackendError, DeviceBusyError, DeviceStatus
+from he2midi.core.inputs.gamepad_win import GamepadWinBackend
 from he2midi.core.inputs.hid_backend import HidBackend
 from he2midi.core.inputs.hid_protocols import (
     DrunkDeerAdapter,
@@ -34,9 +53,11 @@ from he2midi.core.inputs.wooting_sdk import (
     WootingSdkBackend,
     WootingSdkDeviceInfo,
 )
+from he2midi.core.midi.base import MidiOutputBackend, MidiPortInfo
 
 try:
-    from tests.fakes import FakeHidHandle, FakeHidTransport, FakeWootingSdkClient
+    from tests.fakes import FakeHidHandle, FakeHidTransport, FakeWootingSdkClient, MockMidiOut
+    from tests.hid_fixture_harness import FakeGamepadPoller, VirtualClock
     from tests.protocol_builders import (
         build_drunkdeer_reply_chunks,
         build_keychron_full_replies,
@@ -49,7 +70,8 @@ try:
         build_sayo_v2_reply_packet,
     )
 except ImportError:  # pragma: no cover
-    from fakes import FakeHidHandle, FakeHidTransport, FakeWootingSdkClient  # type: ignore[no-redef]
+    from fakes import FakeHidHandle, FakeHidTransport, FakeWootingSdkClient, MockMidiOut  # type: ignore[no-redef]
+    from hid_fixture_harness import FakeGamepadPoller, VirtualClock  # type: ignore[no-redef]
     from protocol_builders import (  # type: ignore[no-redef]
         build_drunkdeer_reply_chunks,
         build_keychron_full_replies,
@@ -553,6 +575,526 @@ class TestProductionTestDoubleEviction(unittest.TestCase):
             text = py_file.read_text(encoding="utf-8")
             for sym in forbidden:
                 self.assertNotIn(sym, text, f"Forbidden test/legacy symbol {sym!r} found in {py_file}")
+
+
+class TestAtomicConfigEngineAndCliFixes(unittest.TestCase):
+    def test_atomic_config_save_uses_os_replace_and_preserves_original_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg_path = tmp_dir / "config.json"
+
+            cfg1 = AppConfig()
+            cfg1.ui.theme = "dark"
+            real_replace = os.replace
+            with patch("he2midi.core.config.os.replace", wraps=real_replace) as mock_replace:
+                cfg1.save(cfg_path)
+                self.assertEqual(mock_replace.call_count, 1)
+
+            original_text = cfg_path.read_text(encoding="utf-8")
+            self.assertEqual(json.loads(original_text)["ui"]["theme"], "dark")
+            self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
+
+            # Failure during serialization preserves original config and leaves zero .tmp files
+            cfg2 = AppConfig()
+            cfg2.ui.theme = "light"
+            with patch("he2midi.core.config.json.dump", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    cfg2.save(cfg_path)
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), original_text)
+            self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
+
+            # Failure during os.replace preserves original config and cleans up temp file
+            with patch("he2midi.core.config.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    cfg2.save(cfg_path)
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), original_text)
+            self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
+
+    def test_smart_bind_ignores_stale_polled_hid_samples_seeds_gamepad_and_probes_tier2(self) -> None:
+        clock = VirtualClock(0.0)
+        sayo_info = HidDeviceInfo(
+            path=b"fake://sayo-stale",
+            vendor_id=0x8089,
+            product_id=0x0009,
+            usage_page=0xFF11,
+            usage=1,
+            interface_number=2,
+            manufacturer_string="SayoDevice",
+            product_string="SayoDevice O3C",
+            serial_number="SAYO-STALE",
+        )
+        sayo_um = [3160]  # 80% travel (>= 0.35 auto-lock threshold)
+        sayo_handle = FakeHidHandle(
+            on_write=lambda pkt: [build_sayo_v2_reply_packet(pkt[7], travel_um=sayo_um[0], max_travel_um=3950)]
+        )
+        gp_poller = FakeGamepadPoller(
+            xinput={0: {"lt": 0.0, "rt": 0.0, "lx": 0.50, "ly": 0.50, "rx": 0.50, "ry": 0.50}}
+        )
+        sdk_client = FakeWootingSdkClient(
+            devices=[WootingSdkDeviceInfo(77, 0xCAFE, 0x0042, "CustomHE", "Exotic HE")]
+        )
+        manager = DeviceManager(
+            [
+                HidBackend(
+                    transport=FakeHidTransport(devices=[sayo_info], handles={sayo_info.path: sayo_handle}),
+                    clock=clock,
+                ),
+                WootingSdkBackend(client=sdk_client, clock=clock),
+                GamepadWinBackend(poller=gp_poller, clock=clock),
+            ],
+            clock=clock,
+        )
+        cfg = AppConfig(
+            bindings=[
+                BindingConfig(
+                    id="primary",
+                    enabled=True,
+                    source=DeviceBindingRef(
+                        backend="hid",
+                        protocol_id="sayo_v2",
+                        device_id="hid:8089:0009:SAYO-STALE",
+                        key_id="vendor:sayo:0",
+                        raw_unit="um",
+                    ),
+                )
+            ]
+        )
+        engine = MidiEngine(cfg, midi=MockMidiOut(supports_virtual=True), device_manager=manager, clock=clock)
+        self.assertTrue(engine.connect_input(start_threads=False))
+        # Healthy Tier 1 present + non-SDK binding -> Tier 2 skipped during normal connect_input()
+        self.assertEqual(sdk_client.init_calls, 0)
+
+        # Populate stale 80% sample on Sayo AND resting 0.50 thumbsticks on Gamepad
+        manager.set_watched_keys(None)
+        manager.step_all_sessions(clock.now())
+        stale = manager.get_sample("hid:8089:0009:SAYO-STALE", "vendor:sayo:0")
+        self.assertIsNotNone(stale)
+        assert stale is not None
+        self.assertGreaterEqual(stale.normalized, 0.75)
+
+        # Release Sayo back to 0 before entering Smart Bind (cached sample in manager is still 0.80!)
+        sayo_um[0] = 0
+        self.assertTrue(
+            engine.begin_learn_capture(auto_lock_delta=SMART_BIND_AUTO_LOCK_DELTA, start_threads=False)
+        )
+        # Must NOT immediately auto-lock on stale polled HID sample >= 0.35!
+        self.assertFalse(engine.is_learn_locked())
+        # Smart Bind DOES probe Tier 2 so SDK-only boards can be bound
+        self.assertEqual(sdk_client.init_calls, 1)
+
+        # Slight thumbstick jitter from seeded 0.50 -> 0.55 must not auto-lock
+        clock.advance(0.01)
+        gp_poller.xinput[0]["lx"] = 0.55
+        manager.step_all_sessions(clock.now())
+        self.assertFalse(engine.is_learn_locked())
+
+        # Deliberate LT press to 0.60 locks immediately
+        clock.advance(0.01)
+        gp_poller.xinput[0]["lt"] = 0.60
+        manager.step_all_sessions(clock.now())
+        self.assertTrue(engine.is_learn_locked())
+        ok, _ = engine.finish_learn_capture()
+        self.assertTrue(ok)
+        self.assertEqual(cfg.active_binding.source.key_id, "gamepad:xinput:0:lt")
+
+        # Saved binding explicitly targeting wooting_sdk probes Tier 2 during connect_input()
+        sdk_client2 = FakeWootingSdkClient(
+            devices=[WootingSdkDeviceInfo(77, 0xCAFE, 0x0042, "CustomHE", "Exotic HE")]
+        )
+        dm2 = DeviceManager(
+            [
+                HidBackend(
+                    transport=FakeHidTransport(devices=[sayo_info], handles={sayo_info.path: FakeHidHandle()}),
+                    clock=clock,
+                ),
+                WootingSdkBackend(client=sdk_client2, clock=clock),
+            ],
+            clock=clock,
+        )
+        cfg_sdk = AppConfig(
+            bindings=[
+                BindingConfig(
+                    id="sdk_b",
+                    enabled=True,
+                    source=DeviceBindingRef(backend="wooting_sdk", protocol_id="wooting_sdk", key_id="hid:07:e0"),
+                )
+            ],
+            active_binding_id="sdk_b",
+        )
+        engine2 = MidiEngine(cfg_sdk, midi=MockMidiOut(supports_virtual=True), device_manager=dm2, clock=clock)
+        self.assertTrue(engine2.connect_input(start_threads=False))
+        self.assertEqual(sdk_client2.init_calls, 1)
+        self.assertEqual(engine2.snapshot.protocol_id, "wooting_sdk")
+
+    def test_reset_state_after_config_reset_clears_resolution_meters_and_watched_keys(self) -> None:
+        clock = VirtualClock(0.0)
+        sayo_info = HidDeviceInfo(
+            path=b"fake://sayo-reset",
+            vendor_id=0x8089,
+            product_id=0x0009,
+            usage_page=0xFF11,
+            usage=1,
+            interface_number=2,
+            manufacturer_string="SayoDevice",
+            product_string="SayoDevice O3C",
+            serial_number="SAYO-RST",
+        )
+        sayo_handle = FakeHidHandle(
+            on_write=lambda pkt: [build_sayo_v2_reply_packet(pkt[7], travel_um=3950, max_travel_um=3950)]
+        )
+        manager = DeviceManager(
+            [
+                HidBackend(
+                    transport=FakeHidTransport(devices=[sayo_info], handles={sayo_info.path: sayo_handle}),
+                    clock=clock,
+                )
+            ],
+            clock=clock,
+        )
+        cfg = AppConfig(
+            bindings=[
+                BindingConfig(
+                    id="primary",
+                    enabled=True,
+                    source=DeviceBindingRef(
+                        backend="hid",
+                        protocol_id="sayo_v2",
+                        device_id="hid:8089:0009:SAYO-RST",
+                        key_id="vendor:sayo:0",
+                        key_label="Sayo Key 1",
+                        raw_unit="um",
+                    ),
+                    dsp=DspConfig(
+                        deadzone_start=0.0,
+                        deadzone_end=0.0,
+                        smoothing_ms=0.0,
+                        max_midi_hz=0.0,
+                        gate_enabled=True,
+                        gate_cc=12,
+                    ),
+                    midi=MidiTargetConfig(channel=1, cc_number=11),
+                )
+            ]
+        )
+        engine = MidiEngine(cfg, midi=MockMidiOut(supports_virtual=True), device_manager=manager, clock=clock)
+        self.assertTrue(engine.connect_midi())
+        self.assertTrue(engine.connect_input(start_threads=False))
+
+        manager.step_all_sessions(clock.now())
+        engine.tick(clock.now())
+        self.assertEqual(engine.snapshot.cc_value, 127)
+        self.assertEqual(engine.snapshot.gate_value, 127)
+        self.assertAlmostEqual(engine.snapshot.normalized_travel, 1.0, places=3)
+        self.assertEqual(engine.snapshot.key_label, "Sayo Key 1")
+        self.assertTrue(engine.snapshot.binding_snapshots)
+        self.assertTrue(engine._resolved_device_by_binding)
+
+        cfg.reset_to_defaults()
+        engine.reset_state_after_config_reset()
+
+        self.assertEqual(engine._resolved_device_by_binding, {})
+        self.assertEqual(engine.snapshot.raw_value, 0.0)
+        self.assertEqual(engine.snapshot.raw_unit, "norm")
+        self.assertEqual(engine.snapshot.normalized_travel, 0.0)
+        self.assertEqual(engine.snapshot.cc_value, 0)
+        self.assertEqual(engine.snapshot.gate_value, 0)
+        self.assertEqual(engine.snapshot.key_label, "")
+        self.assertEqual(engine.snapshot.binding_snapshots, {})
+        # Open session watched keys must now be empty so unbound polls pause cleanly
+        sess = manager._sessions["hid:8089:0009:SAYO-RST"]
+        self.assertEqual(sess._watched_keys, set())
+
+    def test_connect_input_prefers_ready_over_needs_vendor_software_and_returns_input_connected(self) -> None:
+        clock = VirtualClock(0.0)
+        razer_info = HidDeviceInfo(
+            path=b"fake://rz-only",
+            vendor_id=0x1532,
+            product_id=0x0266,
+            usage_page=0x0001,
+            usage=0x0002,
+            interface_number=1,
+            manufacturer_string="Razer",
+            product_string="Razer Huntsman V2 Analog",
+            serial_number="RZ-ENG",
+        )
+        wooting_info = HidDeviceInfo(
+            path=b"fake://w-ready",
+            vendor_id=WOOTING_VID,
+            product_id=0x1312,
+            usage_page=WOOTING_V2_USAGE_PAGE,
+            usage=1,
+            interface_number=2,
+            manufacturer_string="Wooting",
+            product_string="Wooting 60HE",
+            serial_number="W-ENG",
+        )
+
+        # Only Razer (NEEDS_VENDOR_SOFTWARE) -> connect_input() returns False, session still open
+        rz_handle = FakeHidHandle()
+        dm_only_rz = DeviceManager(
+            [
+                HidBackend(
+                    transport=FakeHidTransport(devices=[razer_info], handles={razer_info.path: rz_handle}),
+                    adapters=[RazerHidAdapter(synapse_detector=lambda: False)],
+                    clock=clock,
+                    platform="win32",
+                )
+            ],
+            clock=clock,
+        )
+        eng_rz = MidiEngine(AppConfig(), midi=MockMidiOut(supports_virtual=True), device_manager=dm_only_rz, clock=clock)
+        self.assertFalse(eng_rz.connect_input(start_threads=False))
+        self.assertFalse(eng_rz.snapshot.input_connected)
+        self.assertEqual(eng_rz.snapshot.device_status, DeviceStatus.NEEDS_VENDOR_SOFTWARE)
+
+        # Real Report ID 7 arrives -> engine snapshot auto-promotes to connected + READY
+        rz_handle.push_input_report(build_razer_v2_report([(0x1F, 200)]))
+        dm_only_rz.step_all_sessions(clock.now())
+        self.assertTrue(eng_rz.snapshot.input_connected)
+        self.assertEqual(eng_rz.snapshot.device_status, DeviceStatus.READY)
+
+        # Both Razer (NEEDS_VENDOR_SOFTWARE) and Wooting (READY) -> prefers READY Wooting
+        dm_both = DeviceManager(
+            [
+                HidBackend(
+                    transport=FakeHidTransport(
+                        devices=[razer_info, wooting_info],
+                        handles={razer_info.path: FakeHidHandle(), wooting_info.path: FakeHidHandle()},
+                    ),
+                    adapters=[RazerHidAdapter(synapse_detector=lambda: False), *HidBackend()._adapters],
+                    clock=clock,
+                    platform="win32",
+                )
+            ],
+            clock=clock,
+        )
+        eng_both = MidiEngine(AppConfig(), midi=MockMidiOut(supports_virtual=True), device_manager=dm_both, clock=clock)
+        self.assertTrue(eng_both.connect_input(start_threads=False))
+        self.assertTrue(eng_both.snapshot.input_connected)
+        self.assertEqual(eng_both.snapshot.protocol_id, "wooting_v2")
+
+    def test_main_cli_help_forwarding_for_root_and_subcommands(self) -> None:
+        buf_cli = io.StringIO()
+        with redirect_stdout(buf_cli):
+            with self.assertRaises(SystemExit) as ctx_cli:
+                app_main.main(["--cli", "--help"])
+        self.assertEqual(ctx_cli.exception.code, 0)
+        cli_out = buf_cli.getvalue()
+        self.assertIn("he2midi-cli", cli_out)
+        self.assertIn("devices", cli_out)
+        self.assertIn("diagnose", cli_out)
+        self.assertIn("capture", cli_out)
+
+        buf_cap = io.StringIO()
+        with redirect_stdout(buf_cap):
+            with self.assertRaises(SystemExit) as ctx_cap:
+                app_main.main(["--cli", "capture", "--help"])
+        self.assertEqual(ctx_cap.exception.code, 0)
+        cap_out = buf_cap.getvalue()
+        self.assertIn("--vid", cap_out)
+        self.assertIn("--out", cap_out)
+
+        buf_root = io.StringIO()
+        with redirect_stdout(buf_root):
+            with self.assertRaises(SystemExit) as ctx_root:
+                app_main.main(["--help"])
+        self.assertEqual(ctx_root.exception.code, 0)
+        self.assertIn("--cli", buf_root.getvalue())
+
+    def test_capture_command_prints_polled_board_note_when_zero_packets(self) -> None:
+        info = HidDeviceInfo(
+            path=b"fake://keychron-cap",
+            vendor_id=0x3434,
+            product_id=0x0B10,
+            usage_page=0xFF60,
+            usage=0x61,
+            interface_number=1,
+            manufacturer_string="Keychron",
+            product_string="Keychron Q1 HE",
+            serial_number="KC-CAP",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            buf_zero = io.StringIO()
+            rc_zero = run_capture_command(
+                vid=0x3434,
+                out_path=Path(tmp) / "zero.jsonl",
+                duration_sec=0.05,
+                transport=FakeHidTransport(devices=[info], handles={info.path: FakeHidHandle()}),
+                stream=buf_zero,
+            )
+            self.assertEqual(rc_zero, 0)
+            out_zero = buf_zero.getvalue()
+            self.assertIn("0 packet(s)", out_zero)
+            for board in ("Keychron", "DrunkDeer", "Madlions", "SayoDevice"):
+                self.assertIn(board, out_zero)
+            self.assertIn("host queries", out_zero)
+
+            buf_one = io.StringIO()
+            rc_one = run_capture_command(
+                vid=0x3434,
+                out_path=Path(tmp) / "one.jsonl",
+                duration_sec=0.05,
+                transport=FakeHidTransport(
+                    devices=[info],
+                    handles={info.path: FakeHidHandle(read_queue=[bytes([0xAA] * 32)])},
+                ),
+                stream=buf_one,
+            )
+            self.assertEqual(rc_one, 0)
+            self.assertNotIn("polled boards", buf_one.getvalue())
+
+
+class TestGuiThreadSafetyTrayAndCodebaseHealth(unittest.TestCase):
+    def test_gui_no_direct_cross_thread_after_and_queue_debounce_closing_guards(self) -> None:
+        app_path = Path(__file__).resolve().parents[1] / "he2midi" / "gui" / "app.py"
+        tree = ast.parse(app_path.read_text(encoding="utf-8"), filename=str(app_path))
+
+        def _find_method(cls_name: str, method_name: str) -> ast.FunctionDef:
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                    for item in node.body:
+                        if isinstance(item, ast.FunctionDef) and item.name == method_name:
+                            return item
+            raise AssertionError(f"Missing {cls_name}.{method_name}")
+
+        # None of these methods/workers may call self.after(...) directly
+        for mname in ("_on_system_device_change", "_on_reconnect_inputs", "_on_calibrate_range", "_on_learn_sweep"):
+            fn = _find_method("He2MidiApp", mname)
+            for sub in ast.walk(fn):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "after"
+                ):
+                    self.fail(f"Found direct .after() call in He2MidiApp.{mname}")
+
+        # Exercise queue drain, slider debounce, and _closing guards headlessly if customtkinter is installed
+        try:
+            from he2midi.gui.app import He2MidiApp
+        except ImportError:  # pragma: no cover
+            return
+
+        stub = He2MidiApp.__new__(He2MidiApp)
+        stub._closing = False
+        stub._ui_queue = queue.SimpleQueue()
+        stub._poll_after_id = None
+        stub._save_debounce_after_id = None
+        stub._bind_dialog = None
+        stub._busy = True
+
+        scheduled: list[tuple[int, object]] = []
+        cancelled: list[str] = []
+        next_id = [0]
+
+        def _fake_after(delay_ms: int, cb) -> str:
+            next_id[0] += 1
+            tid = f"t{next_id[0]}"
+            scheduled.append((delay_ms, cb))
+            return tid
+
+        stub.after = _fake_after  # type: ignore[method-assign]
+        stub.after_cancel = lambda tid: cancelled.append(tid)  # type: ignore[method-assign]
+
+        saved_count = [0]
+
+        class _DummyCfg:
+            def save(self) -> None:
+                saved_count[0] += 1
+
+        stub.cfg = _DummyCfg()  # type: ignore[assignment]
+
+        # Enqueue two callbacks; first sets _closing=True -> second must NOT execute
+        ran: list[str] = []
+        stub._enqueue_ui(lambda: (ran.append("first"), setattr(stub, "_closing", True)))
+        stub._enqueue_ui(lambda: ran.append("second"))
+        stub._drain_ui_queue()
+        self.assertEqual(ran, ["first"])
+
+        # Debounced save cancels prior timer and flushes once when open; skips when closing
+        stub._closing = False
+        stub._schedule_debounced_save(250)
+        stub._schedule_debounced_save(250)
+        self.assertEqual(cancelled, ["t1"])
+        self.assertEqual(len(scheduled), 2)
+        self.assertEqual(saved_count[0], 0)
+        stub._flush_debounced_save()
+        self.assertEqual(saved_count[0], 1)
+
+        stub._closing = True
+        stub._flush_debounced_save()
+        self.assertEqual(saved_count[0], 1)
+        # All async completion handlers must return immediately when _closing=True (never touching widgets)
+        stub._on_reconnect_done(True)
+        stub._on_calibrate_done(True, "ok")
+        stub._on_learn_done()
+        stub._on_bind_key_done(True, "ok")
+        stub._on_after_power_resume_ui()
+
+    def test_win32_tray_64bit_safe_ctypes_signatures(self) -> None:
+        if sys.platform != "win32":
+            return
+        from ctypes import wintypes
+        from he2midi.gui import tray
+
+        for fn_name in ("GetMessageW", "TranslateMessage", "DispatchMessageW", "PostQuitMessage", "CreatePopupMenu"):
+            fn = getattr(tray.user32, fn_name)
+            self.assertIsNotNone(fn.argtypes, f"user32.{fn_name}.argtypes must be explicitly set")
+        self.assertEqual(tray.user32.DispatchMessageW.restype, tray.LRESULT)
+        self.assertEqual(tray.user32.AppendMenuW.argtypes[2], wintypes.WPARAM)
+        self.assertEqual(tray.user32.CreatePopupMenu.argtypes, [])
+        self.assertEqual(tray.user32.PostQuitMessage.argtypes, [ctypes.c_int])
+
+    def test_midi_backend_shared_resolve_port_helper(self) -> None:
+        class _DummyMidi(MidiOutputBackend):
+            def __init__(self, ports: list[MidiPortInfo]) -> None:
+                self._ports = ports
+
+            @property
+            def supports_virtual_port(self) -> bool:
+                return False
+
+            @property
+            def is_open(self) -> bool:
+                return False
+
+            @property
+            def active_port_name(self) -> str:
+                return ""
+
+            def list_ports(self) -> list[MidiPortInfo]:
+                return list(self._ports)
+
+            def open_port(self, port_id_or_name: str) -> MidiPortInfo:
+                return self._resolve_port(port_id_or_name)
+
+            def close(self) -> None:
+                pass
+
+            def send_cc(self, channel: int, cc_number: int, value: int) -> None:
+                pass
+
+        midi = _DummyMidi([MidiPortInfo("0", "Synth"), MidiPortInfo("1", "loopMIDI Port 1")])
+        self.assertEqual(midi._resolve_port("1").name, "loopMIDI Port 1")
+        self.assertEqual(midi._resolve_port("Synth").port_id, "0")
+        self.assertEqual(midi._resolve_port("loopmidi").port_id, "1")
+        with self.assertRaises(RuntimeError):
+            midi._resolve_port("missing-port")
+
+    def test_all_python_files_are_clean_utf8_without_bom_or_mojibake(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        py_files = [
+            repo_root / "main.py",
+            repo_root / "cli_main.py",
+            *(repo_root / "he2midi").rglob("*.py"),
+            *(repo_root / "tests").rglob("*.py"),
+        ]
+        mojibake_tokens = ("\u00c3\u00a2", "\u00c2\u00b5", "\u00c2\u00b7", "\u00e2\u20ac", "\ufffd")
+        for py_file in py_files:
+            raw = py_file.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM found in {py_file}")
+            text = raw.decode("utf-8")
+            for tok in mojibake_tokens:
+                self.assertNotIn(tok, text, f"Mojibake marker {tok!r} found in {py_file}")
 
 
 if __name__ == "__main__":

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import ctypes
 from pathlib import Path
+import queue
 import sys
 import threading
 import tkinter as tk
 from tkinter import messagebox
+from typing import Callable
 import webbrowser
 
 import customtkinter as ctk
@@ -408,11 +410,14 @@ class He2MidiApp(ctk.CTk):
         self._busy = False
         self._syncing_ui = False
         self._in_tray = False
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._poll_after_id: str | None = None
+        self._save_debounce_after_id: str | None = None
         self._tray = create_tray_icon(
             tooltip=f"he2midi v{__version__} — Running in background",
             icon_path=_find_icon_path(),
-            on_restore=lambda: self.after(0, self._restore_from_tray),
-            on_quit=lambda: self.after(0, self._on_close),
+            on_restore=lambda: self._enqueue_ui(self._restore_from_tray),
+            on_quit=lambda: self._enqueue_ui(self._on_close),
             on_device_change=self._on_system_device_change,
             on_power_resume=self._on_system_power_resume,
         )
@@ -423,7 +428,55 @@ class He2MidiApp(ctk.CTk):
 
         self.bind("<Unmap>", self._on_unmap)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.after(33, self._poll_snapshot)
+        self._schedule_poll(33)
+
+    def _enqueue_ui(self, callback: Callable[[], None]) -> None:
+        """Thread-safely queue a UI callback to execute on the main Tk thread."""
+        if not self._closing:
+            self._ui_queue.put(callback)
+
+    def _drain_ui_queue(self) -> None:
+        """Drain queued callbacks on the main Tk thread."""
+        while not self._closing:
+            try:
+                cb = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            cb()
+
+    def _schedule_poll(self, delay_ms: int) -> None:
+        if self._closing:
+            return
+        if self._poll_after_id is not None:
+            try:
+                self.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+        self._poll_after_id = self.after(delay_ms, self._poll_snapshot)
+
+    def _schedule_debounced_save(self, delay_ms: int = 250) -> None:
+        if self._closing:
+            return
+        if self._save_debounce_after_id is not None:
+            try:
+                self.after_cancel(self._save_debounce_after_id)
+            except Exception:
+                pass
+        self._save_debounce_after_id = self.after(delay_ms, self._flush_debounced_save)
+
+    def _cancel_debounced_save(self) -> None:
+        if self._save_debounce_after_id is not None:
+            try:
+                self.after_cancel(self._save_debounce_after_id)
+            except Exception:
+                pass
+            self._save_debounce_after_id = None
+
+    def _flush_debounced_save(self) -> None:
+        self._save_debounce_after_id = None
+        if self._closing:
+            return
+        self.cfg.save()
 
     def _apply_window_icon(self) -> None:
         photo = _apply_window_icon(self, is_closed=lambda: self._closing)
@@ -1068,7 +1121,16 @@ class He2MidiApp(ctk.CTk):
             self._syncing_ui = False
 
     def _poll_snapshot(self) -> None:
-        if self._closing or self._in_tray:
+        self._poll_after_id = None
+        if self._closing:
+            return
+
+        self._drain_ui_queue()
+        if self._closing:
+            return
+
+        if self._in_tray:
+            self._schedule_poll(100)
             return
 
         snap = self.engine.snapshot
@@ -1103,7 +1165,7 @@ class He2MidiApp(ctk.CTk):
         self.cc_val_label.configure(text=str(snap.cc_value))
         self.cc_bar.set(max(0.0, min(1.0, snap.cc_value / 127.0)))
 
-        self.after(33, self._poll_snapshot)
+        self._schedule_poll(33)
 
     def _on_unmap(self, event: tk.Event) -> None:
         if event.widget is not self or self._closing or self._in_tray or not self._tray.is_supported:
@@ -1120,6 +1182,7 @@ class He2MidiApp(ctk.CTk):
         self._in_tray = True
         self.withdraw()
         self._tray.show()
+        self._schedule_poll(100)
 
     def _restore_from_tray(self) -> None:
         if not self._in_tray or self._closing:
@@ -1131,7 +1194,7 @@ class He2MidiApp(ctk.CTk):
         self.lift()
         self.focus_force()
         self._apply_window_icon()
-        self.after(33, self._poll_snapshot)
+        self._schedule_poll(33)
 
     def _set_status(self, text: str) -> None:
         self.status_label.configure(text=text)
@@ -1208,7 +1271,7 @@ class He2MidiApp(ctk.CTk):
         self.cfg.active_binding.dsp.smoothing_ms = float(ms)
         self.smooth_val_label.configure(text=f"{ms} ms")
         self.preset_var.set("Custom")
-        self.cfg.save()
+        self._schedule_debounced_save()
 
     def _on_deadzone_change(self, value: float) -> None:
         if self._syncing_ui:
@@ -1220,7 +1283,7 @@ class He2MidiApp(ctk.CTk):
         binding.dsp.deadzone_end = frac
         self.dz_val_label.configure(text=f"{pct}%")
         self.preset_var.set("Custom")
-        self.cfg.save()
+        self._schedule_debounced_save()
 
     def _on_invert_toggle(self) -> None:
         if self._syncing_ui:
@@ -1259,20 +1322,11 @@ class He2MidiApp(ctk.CTk):
     def _on_system_device_change(self) -> None:
         """Called from Win32TrayIcon WndProc on USB/HID hotplug events."""
         self.engine.notify_device_change()
-        if not self._closing:
-            try:
-                self.after(350, self._update_input_bar_and_banner)
-            except Exception:
-                pass
 
     def _on_system_power_resume(self) -> None:
         """Called from Win32TrayIcon WndProc after sleep/hibernate resume."""
         self.engine.notify_power_resume()
-        if not self._closing:
-            try:
-                self.after(200, self._on_after_power_resume_ui)
-            except Exception:
-                pass
+        self._enqueue_ui(lambda: None if self._closing else self.after(200, self._on_after_power_resume_ui))
 
     def _on_after_power_resume_ui(self) -> None:
         if self._closing:
@@ -1289,11 +1343,13 @@ class He2MidiApp(ctk.CTk):
 
         def _worker() -> None:
             ok = self.engine.reconnect_inputs(force_reset_unhealthy=True)
-            self.after(0, lambda: self._on_reconnect_done(ok))
+            self._enqueue_ui(lambda: self._on_reconnect_done(ok))
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_reconnect_done(self, ok: bool) -> None:
+        if self._closing:
+            return
         self._busy = False
         self.reconnect_btn.configure(state="normal", text="Reconnect")
         self._update_input_bar_and_banner()
@@ -1328,6 +1384,8 @@ class He2MidiApp(ctk.CTk):
 
     def _on_bind_key_done(self, ok: bool, msg: str) -> None:
         self._bind_dialog = None
+        if self._closing:
+            return
         self._busy = False
         self._set_action_buttons_enabled(True)
         if ok:
@@ -1345,16 +1403,18 @@ class He2MidiApp(ctk.CTk):
 
         def _worker() -> None:
             ok, msg = self.engine.calibrate_range(duration_sec=4.0)
-            if ok:
-                self.cfg.save()
-            self.after(0, lambda: self._on_calibrate_done(ok, msg))
+            self._enqueue_ui(lambda: self._on_calibrate_done(ok, msg))
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_calibrate_done(self, ok: bool, msg: str) -> None:
+        if self._closing:
+            return
         self._busy = False
         self.calibrate_btn.configure(text="Calibrate Range")
         self._set_action_buttons_enabled(True)
+        if ok:
+            self.cfg.save()
         self._update_input_bar_and_banner()
         self._set_status(msg if ok else f"Calibration failed: {msg}")
 
@@ -1377,11 +1437,13 @@ class He2MidiApp(ctk.CTk):
 
         def _worker() -> None:
             self.engine.trigger_learn_sweep()
-            self.after(0, self._on_learn_done)
+            self._enqueue_ui(self._on_learn_done)
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_learn_done(self) -> None:
+        if self._closing:
+            return
         self._busy = False
         self.learn_btn.configure(text="Send MIDI Learn Sweep")
         self._set_action_buttons_enabled(True)
@@ -1398,11 +1460,10 @@ class He2MidiApp(ctk.CTk):
         if not confirmed:
             return
 
+        self._cancel_debounced_save()
         AppConfig.delete()
         self.cfg.reset_to_defaults()
-        self.engine.dsp.cfg = self.cfg.active_binding.dsp
-        self.engine.dsp.reset()
-        self.engine.snapshot.key_label = ""
+        self.engine.reset_state_after_config_reset()
         self.preset_var.set("Custom")
         ctk.set_appearance_mode(self.cfg.ui.theme)
         self._sync_ui_from_config()
@@ -1415,6 +1476,13 @@ class He2MidiApp(ctk.CTk):
         if self._closing:
             return
         self._closing = True
+        self._cancel_debounced_save()
+        if self._poll_after_id is not None:
+            try:
+                self.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+            self._poll_after_id = None
         if self._bind_dialog is not None:
             try:
                 self._bind_dialog._on_cancel()

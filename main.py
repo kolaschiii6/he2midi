@@ -10,6 +10,13 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="he2midi",
         description="Convert Hall Effect switch travel to 0-127 MIDI CC.",
+        add_help=False,
+    )
+    parser.add_argument(
+        "-h",
+        "--help",
+        action="store_true",
+        help="Show this help message and exit.",
     )
     parser.add_argument(
         "--cli",
@@ -37,7 +44,13 @@ def main(argv: list[str] | None = None) -> None:
         if args.no_wooting_sdk:
             cli_argv.append("--no-wooting-sdk")
         cli_argv.extend(remainder)
+        if args.help:
+            cli_argv.append("--help")
         raise SystemExit(run_cli(cli_argv))
+
+    if args.help:
+        parser.print_help()
+        raise SystemExit(0)
 
     if remainder:
         parser.error(f"unrecognized arguments: {' '.join(remainder)}")

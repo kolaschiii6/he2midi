@@ -29,295 +29,120 @@ class HardwareEntry:
     help_url: str = ""
 
 
+_NATIVE_MODELS: tuple[tuple[int, int | None, str, str], ...] = (
+    (0x8089, None, "SayoDevice", "SayoDevice HE Keypad"),
+    (0x31E3, None, "Wooting", "Wooting Analog Keyboard"),
+    (0x03EB, 0xFF01, "Wooting", "Wooting One"),
+    (0x03EB, 0xFF02, "Wooting", "Wooting Two"),
+    (0x352D, None, "DrunkDeer", "DrunkDeer HE Keyboard"),
+    (0x19F5, None, "NuPhy", "NuPhy HE Keyboard"),
+    (0x373B, None, "Madlions", "Madlions MAD HE Keyboard"),
+)
+
+_KEYCHRON_CAVEAT_VENDORS: tuple[tuple[int, str], ...] = (
+    (0x3434, "Keychron"),
+    (0x362D, "Lemokey"),
+)
+
+# Exact analog PIDs to avoid matching Razer mice/headsets
+_RAZER_ANALOG_MODELS: tuple[tuple[int, str], ...] = (
+    (0x0266, "Razer Huntsman V2 Analog"),
+    (0x0282, "Razer Huntsman Mini Analog"),
+    (0x02A6, "Razer Huntsman V3 Pro"),
+    (0x02A7, "Razer Huntsman V3 Pro Tenkeyless"),
+    (0x02B0, "Razer Huntsman V3 Pro Mini"),
+)
+
+_STEELSERIES_APEX_MODELS: tuple[tuple[int, str], ...] = (
+    (0x1610, "Apex Pro"),
+    (0x1614, "Apex Pro TKL"),
+    (0x1628, "Apex Pro TKL (2023)"),
+    (0x162A, "Apex Pro TKL Wireless"),
+    (0x162C, "Apex Pro Mini"),
+    (0x162E, "Apex Pro Mini Wireless"),
+    (0x1642, "Apex Pro Gen 3"),
+    (0x1644, "Apex Pro TKL Gen 3"),
+)
+
+_OTHER_UNSUPPORTED_MODELS: tuple[tuple[int, int, str, str, str], ...] = (
+    (
+        0x1B1C,
+        0x1BF0,
+        "Corsair",
+        "K70 MAX",
+        "Corsair K70 MAX does not expose raw analog switch travel over HID.",
+    ),
+    (
+        0x046D,
+        0xC354,
+        "Logitech",
+        "G PRO X TKL RAPID",
+        "Logitech G PRO X TKL RAPID only reports the single deepest key and lacks full per-key analog HID.",
+    ),
+    (
+        0x3151,
+        0x4015,
+        "Akko / MonsGeek",
+        "Akko MOD 007 HE / MonsGeek HE",
+        "Akko / MonsGeek HE analog query mode disables normal digital typing and is not auto-enabled by he2midi.",
+    ),
+    (
+        0x363D,
+        0x0001,
+        "Keydous",
+        "Keydous HE Keyboard",
+        "Keydous HE firmware omits key identifiers in analog reports and is unsupported.",
+    ),
+)
+
 # Exact (vendor_id, product_id) entries take priority over vendor-wide (vendor_id, None) entries.
 HARDWARE_DB: tuple[HardwareEntry, ...] = (
-    # --- Native Tier 1 HE Keyboards & Keypads ---
-    HardwareEntry(
-        vendor_id=0x8089,
-        product_id=None,
-        vendor_name="SayoDevice",
-        model_name="SayoDevice HE Keypad",
-        support_level="native",
-        default_status=DeviceStatus.READY,
+    *(
+        HardwareEntry(vid, pid, vendor, model, "native", DeviceStatus.READY)
+        for vid, pid, vendor, model in _NATIVE_MODELS
     ),
-    HardwareEntry(
-        vendor_id=0x31E3,
-        product_id=None,
-        vendor_name="Wooting",
-        model_name="Wooting Analog Keyboard",
-        support_level="native",
-        default_status=DeviceStatus.READY,
+    *(
+        HardwareEntry(
+            vid,
+            None,
+            vendor,
+            f"{vendor} HE Keyboard",
+            "caveat",
+            DeviceStatus.POLLING_STOCK_WARNING,
+            f"{vendor} stock firmware uses polled analog mode. "
+            "For lowest latency, consider flashing AnalogSense custom QMK push firmware.",
+            help_url=KEYCHRON_CUSTOM_FW_URL,
+        )
+        for vid, vendor in _KEYCHRON_CAVEAT_VENDORS
     ),
-    HardwareEntry(
-        vendor_id=0x03EB,
-        product_id=0xFF01,
-        vendor_name="Wooting",
-        model_name="Wooting One",
-        support_level="native",
-        default_status=DeviceStatus.READY,
+    *(
+        HardwareEntry(
+            0x1532,
+            pid,
+            "Razer",
+            model,
+            "caveat",
+            DeviceStatus.NEEDS_VENDOR_SOFTWARE,
+            f"{model} detected — install and start Razer Synapse on Windows to enable analog HID output.",
+            windows_only=True,
+        )
+        for pid, model in _RAZER_ANALOG_MODELS
     ),
-    HardwareEntry(
-        vendor_id=0x03EB,
-        product_id=0xFF02,
-        vendor_name="Wooting",
-        model_name="Wooting Two",
-        support_level="native",
-        default_status=DeviceStatus.READY,
+    *(
+        HardwareEntry(
+            0x1038,
+            pid,
+            "SteelSeries",
+            model,
+            "unsupported",
+            DeviceStatus.UNSUPPORTED_HARDWARE,
+            f"SteelSeries {model} firmware does not expose raw per-key analog travel over HID.",
+        )
+        for pid, model in _STEELSERIES_APEX_MODELS
     ),
-    HardwareEntry(
-        vendor_id=0x352D,
-        product_id=None,
-        vendor_name="DrunkDeer",
-        model_name="DrunkDeer HE Keyboard",
-        support_level="native",
-        default_status=DeviceStatus.READY,
-    ),
-    HardwareEntry(
-        vendor_id=0x19F5,
-        product_id=None,
-        vendor_name="NuPhy",
-        model_name="NuPhy HE Keyboard",
-        support_level="native",
-        default_status=DeviceStatus.READY,
-    ),
-    HardwareEntry(
-        vendor_id=0x373B,
-        product_id=None,
-        vendor_name="Madlions",
-        model_name="Madlions MAD HE Keyboard",
-        support_level="native",
-        default_status=DeviceStatus.READY,
-    ),
-    # --- Caveat / Stock-Polled / Vendor-Software-Dependent HE Keyboards ---
-    HardwareEntry(
-        vendor_id=0x3434,
-        product_id=None,
-        vendor_name="Keychron",
-        model_name="Keychron HE Keyboard",
-        support_level="caveat",
-        default_status=DeviceStatus.POLLING_STOCK_WARNING,
-        status_message=(
-            "Keychron stock firmware uses polled analog mode. "
-            "For lowest latency, consider flashing AnalogSense custom QMK push firmware."
-        ),
-        help_url=KEYCHRON_CUSTOM_FW_URL,
-    ),
-    HardwareEntry(
-        vendor_id=0x362D,
-        product_id=None,
-        vendor_name="Lemokey",
-        model_name="Lemokey HE Keyboard",
-        support_level="caveat",
-        default_status=DeviceStatus.POLLING_STOCK_WARNING,
-        status_message=(
-            "Lemokey stock firmware uses polled analog mode. "
-            "For lowest latency, consider flashing AnalogSense custom QMK push firmware."
-        ),
-        help_url=KEYCHRON_CUSTOM_FW_URL,
-    ),
-    # Razer Huntsman Analog family (exact analog PIDs to avoid matching Razer mice/headsets)
-    HardwareEntry(
-        vendor_id=0x1532,
-        product_id=0x0266,
-        vendor_name="Razer",
-        model_name="Razer Huntsman V2 Analog",
-        support_level="caveat",
-        default_status=DeviceStatus.NEEDS_VENDOR_SOFTWARE,
-        status_message=(
-            "Razer Huntsman V2 Analog detected — install and start Razer Synapse on Windows "
-            "to enable analog HID output."
-        ),
-        windows_only=True,
-    ),
-    HardwareEntry(
-        vendor_id=0x1532,
-        product_id=0x0282,
-        vendor_name="Razer",
-        model_name="Razer Huntsman Mini Analog",
-        support_level="caveat",
-        default_status=DeviceStatus.NEEDS_VENDOR_SOFTWARE,
-        status_message=(
-            "Razer Huntsman Mini Analog detected — install and start Razer Synapse on Windows "
-            "to enable analog HID output."
-        ),
-        windows_only=True,
-    ),
-    HardwareEntry(
-        vendor_id=0x1532,
-        product_id=0x02A6,
-        vendor_name="Razer",
-        model_name="Razer Huntsman V3 Pro",
-        support_level="caveat",
-        default_status=DeviceStatus.NEEDS_VENDOR_SOFTWARE,
-        status_message=(
-            "Razer Huntsman V3 Pro detected — install and start Razer Synapse on Windows "
-            "to enable analog HID output."
-        ),
-        windows_only=True,
-    ),
-    HardwareEntry(
-        vendor_id=0x1532,
-        product_id=0x02A7,
-        vendor_name="Razer",
-        model_name="Razer Huntsman V3 Pro Tenkeyless",
-        support_level="caveat",
-        default_status=DeviceStatus.NEEDS_VENDOR_SOFTWARE,
-        status_message=(
-            "Razer Huntsman V3 Pro Tenkeyless detected — install and start Razer Synapse on Windows "
-            "to enable analog HID output."
-        ),
-        windows_only=True,
-    ),
-    HardwareEntry(
-        vendor_id=0x1532,
-        product_id=0x02B0,
-        vendor_name="Razer",
-        model_name="Razer Huntsman V3 Pro Mini",
-        support_level="caveat",
-        default_status=DeviceStatus.NEEDS_VENDOR_SOFTWARE,
-        status_message=(
-            "Razer Huntsman V3 Pro Mini detected — install and start Razer Synapse on Windows "
-            "to enable analog HID output."
-        ),
-        windows_only=True,
-    ),
-    # --- Known Unsupported / Fundamentally Limited HE Hardware ---
-    # SteelSeries Apex Pro family
-    HardwareEntry(
-        vendor_id=0x1038,
-        product_id=0x1610,
-        vendor_name="SteelSeries",
-        model_name="Apex Pro",
-        support_level="unsupported",
-        default_status=DeviceStatus.UNSUPPORTED_HARDWARE,
-        status_message=(
-            "SteelSeries Apex Pro firmware does not expose raw per-key analog travel over HID."
-        ),
-    ),
-    HardwareEntry(
-        vendor_id=0x1038,
-        product_id=0x1614,
-        vendor_name="SteelSeries",
-        model_name="Apex Pro TKL",
-        support_level="unsupported",
-        default_status=DeviceStatus.UNSUPPORTED_HARDWARE,
-        status_message=(
-            "SteelSeries Apex Pro TKL firmware does not expose raw per-key analog travel over HID."
-        ),
-    ),
-    HardwareEntry(
-        vendor_id=0x1038,
-        product_id=0x1628,
-        vendor_name="SteelSeries",
-        model_name="Apex Pro TKL (2023)",
-        support_level="unsupported",
-        default_status=DeviceStatus.UNSUPPORTED_HARDWARE,
-        status_message=(
-            "SteelSeries Apex Pro firmware does not expose raw per-key analog travel over HID."
-        ),
-    ),
-    HardwareEntry(
-        vendor_id=0x1038,
-        product_id=0x162A,
-        vendor_name="SteelSeries",
-        model_name="Apex Pro TKL Wireless",
-        support_level="unsupported",
-        default_status=DeviceStatus.UNSUPPORTED_HARDWARE,
-        status_message=(
-            "SteelSeries Apex Pro firmware does not expose raw per-key analog travel over HID."
-        ),
-    ),
-    HardwareEntry(
-        vendor_id=0x1038,
-        product_id=0x162C,
-        vendor_name="SteelSeries",
-        model_name="Apex Pro Mini",
-        support_level="unsupported",
-        default_status=DeviceStatus.UNSUPPORTED_HARDWARE,
-        status_message=(
-            "SteelSeries Apex Pro Mini firmware does not expose raw per-key analog travel over HID."
-        ),
-    ),
-    HardwareEntry(
-        vendor_id=0x1038,
-        product_id=0x162E,
-        vendor_name="SteelSeries",
-        model_name="Apex Pro Mini Wireless",
-        support_level="unsupported",
-        default_status=DeviceStatus.UNSUPPORTED_HARDWARE,
-        status_message=(
-            "SteelSeries Apex Pro Mini firmware does not expose raw per-key analog travel over HID."
-        ),
-    ),
-    HardwareEntry(
-        vendor_id=0x1038,
-        product_id=0x1642,
-        vendor_name="SteelSeries",
-        model_name="Apex Pro Gen 3",
-        support_level="unsupported",
-        default_status=DeviceStatus.UNSUPPORTED_HARDWARE,
-        status_message=(
-            "SteelSeries Apex Pro firmware does not expose raw per-key analog travel over HID."
-        ),
-    ),
-    HardwareEntry(
-        vendor_id=0x1038,
-        product_id=0x1644,
-        vendor_name="SteelSeries",
-        model_name="Apex Pro TKL Gen 3",
-        support_level="unsupported",
-        default_status=DeviceStatus.UNSUPPORTED_HARDWARE,
-        status_message=(
-            "SteelSeries Apex Pro firmware does not expose raw per-key analog travel over HID."
-        ),
-    ),
-    # Corsair K70 MAX
-    HardwareEntry(
-        vendor_id=0x1B1C,
-        product_id=0x1BF0,
-        vendor_name="Corsair",
-        model_name="K70 MAX",
-        support_level="unsupported",
-        default_status=DeviceStatus.UNSUPPORTED_HARDWARE,
-        status_message=(
-            "Corsair K70 MAX does not expose raw analog switch travel over HID."
-        ),
-    ),
-    # Logitech G PRO X TKL RAPID
-    HardwareEntry(
-        vendor_id=0x046D,
-        product_id=0xC354,
-        vendor_name="Logitech",
-        model_name="G PRO X TKL RAPID",
-        support_level="unsupported",
-        default_status=DeviceStatus.UNSUPPORTED_HARDWARE,
-        status_message=(
-            "Logitech G PRO X TKL RAPID only reports the single deepest key and lacks full per-key analog HID."
-        ),
-    ),
-    # Akko / MonsGeek HE boards (analog mode disables normal digital typing)
-    HardwareEntry(
-        vendor_id=0x3151,
-        product_id=0x4015,
-        vendor_name="Akko / MonsGeek",
-        model_name="Akko MOD 007 HE / MonsGeek HE",
-        support_level="unsupported",
-        default_status=DeviceStatus.UNSUPPORTED_HARDWARE,
-        status_message=(
-            "Akko / MonsGeek HE analog query mode disables normal digital typing and is not auto-enabled by he2midi."
-        ),
-    ),
-    # Keydous HE (omits key IDs in analog reports)
-    HardwareEntry(
-        vendor_id=0x363D,
-        product_id=0x0001,
-        vendor_name="Keydous",
-        model_name="Keydous HE Keyboard",
-        support_level="unsupported",
-        default_status=DeviceStatus.UNSUPPORTED_HARDWARE,
-        status_message=(
-            "Keydous HE firmware omits key identifiers in analog reports and is unsupported."
-        ),
+    *(
+        HardwareEntry(vid, pid, vendor, model, "unsupported", DeviceStatus.UNSUPPORTED_HARDWARE, msg)
+        for vid, pid, vendor, model, msg in _OTHER_UNSUPPORTED_MODELS
     ),
 )
 

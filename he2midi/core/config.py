@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -336,15 +337,40 @@ class AppConfig:
         target.parent.mkdir(parents=True, exist_ok=True)
 
         # If loaded via legacy migration, preserve a backup of the original file once
-        if self._migrated_from_version is not None and self._legacy_raw_json is not None:
+        migrated_backup = (
+            self._migrated_from_version is not None and self._legacy_raw_json is not None
+        )
+        if migrated_backup:
             backup = target.with_name(f"{target.stem}.v{self._migrated_from_version}.bak{target.suffix}")
             if not backup.exists():
-                backup.write_text(self._legacy_raw_json, encoding="utf-8")
+                backup.write_text(self._legacy_raw_json or "", encoding="utf-8")
+
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                json.dump(self.to_dict(), fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        if migrated_backup:
             self._migrated_from_version = None
             self._legacy_raw_json = None
-
-        with target.open("w", encoding="utf-8") as f:
-            json.dump(self.to_dict(), f, indent=2)
         return target
 
     @classmethod

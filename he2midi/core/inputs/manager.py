@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
-from typing import Callable, Sequence
+from typing import Callable, Iterable, Sequence
 
 from ..config import BackendConfig
 from .base import (
@@ -29,6 +29,34 @@ _OPENABLE_STATUSES = (
     DeviceStatus.POLLING_STOCK_WARNING,
     DeviceStatus.NEEDS_VENDOR_SOFTWARE,
 )
+
+
+def _stop_sessions_quietly(sessions: Iterable[DeviceSession]) -> None:
+    for session in sessions:
+        try:
+            session.stop()
+        except Exception:
+            pass
+
+
+def _discover_safe(backend: AnalogInputBackend) -> list[InputDeviceDescriptor]:
+    try:
+        return backend.discover()
+    except Exception:
+        return []
+
+
+def _is_tier2_suppressed(
+    backend: AnalogInputBackend,
+    desc: InputDeviceDescriptor,
+    healthy_tier1_vid_pids: set[tuple[int, int]],
+) -> bool:
+    return (
+        backend.tier == 2
+        and bool(desc.vendor_id)
+        and bool(desc.product_id)
+        and (desc.vendor_id, desc.product_id) in healthy_tier1_vid_pids
+    )
 
 
 class DeviceManager:
@@ -108,12 +136,7 @@ class DeviceManager:
         healthy_tier1_vid_pids: set[tuple[int, int]] = set()
 
         for backend in self._backends:
-            try:
-                entries = backend.discover()
-            except Exception:
-                continue
-
-            for desc in entries:
+            for desc in _discover_safe(backend):
                 # Tier 2 (optional Wooting SDK) deduplication against healthy Tier 1 Direct HID adapters
                 if (
                     backend.tier == 1
@@ -129,12 +152,7 @@ class DeviceManager:
                         )
                     if eff_status in _HEALTHY_STATUSES:
                         healthy_tier1_vid_pids.add((desc.vendor_id, desc.product_id))
-                elif (
-                    backend.tier == 2
-                    and desc.vendor_id
-                    and desc.product_id
-                    and (desc.vendor_id, desc.product_id) in healthy_tier1_vid_pids
-                ):
+                elif _is_tier2_suppressed(backend, desc, healthy_tier1_vid_pids):
                     continue
 
                 discovered.append(desc)
@@ -155,11 +173,7 @@ class DeviceManager:
                     or st in (DeviceStatus.BUSY_IN_USE, DeviceStatus.ERROR, DeviceStatus.DISCONNECTED)
                 ):
                     to_close.append(self._sessions.pop(did))
-        for session in to_close:
-            try:
-                session.stop()
-            except Exception:
-                pass
+        _stop_sessions_quietly(to_close)
 
     def get_backend_tier(self, backend_name: str) -> int:
         backend = self._backend_by_name.get(backend_name)
@@ -243,29 +257,20 @@ class DeviceManager:
             if backend.tier != 1:
                 continue
             queried_backends.add(backend.name)
-            try:
-                entries = backend.discover()
-            except Exception:
-                continue
-
-            for desc in entries:
+            for desc in _discover_safe(backend):
                 discovered_ids.add(desc.device_id)
                 self._record_discovered_descriptor(desc)
-
                 if desc.protocol_id == "diagnostic":
                     continue
-
                 if desc.status in _OPENABLE_STATUSES:
                     session = self.open_device(desc, start_thread=start_thread)
+                    eff_status = getattr(session, "status", session.descriptor.status) if session else None
                     if session is not None:
                         opened.append(session.descriptor)
-                        eff_status = getattr(session, "status", session.descriptor.status)
-                        if eff_status in _HEALTHY_STATUSES:
-                            healthy_tier1_count += 1
-                            if desc.vendor_id and desc.product_id:
-                                healthy_tier1_vid_pids.add((desc.vendor_id, desc.product_id))
-                        else:
-                            has_degraded_tier1 = True
+                    if eff_status in _HEALTHY_STATUSES:
+                        healthy_tier1_count += 1
+                        if desc.vendor_id and desc.product_id:
+                            healthy_tier1_vid_pids.add((desc.vendor_id, desc.product_id))
                     else:
                         has_degraded_tier1 = True
                 elif desc.status not in _HEALTHY_STATUSES:
@@ -274,28 +279,14 @@ class DeviceManager:
         # Pass 2: Tier 2 (optional SDK) & Tier 3+ (Gamepads)
         skip_tier2 = (not probe_tier2) and (healthy_tier1_count > 0) and (not has_degraded_tier1)
         for backend in self._backends:
-            if backend.tier == 1:
-                continue
-            if backend.tier == 2 and skip_tier2:
+            if backend.tier == 1 or (backend.tier == 2 and skip_tier2):
                 continue
             queried_backends.add(backend.name)
-            try:
-                entries = backend.discover()
-            except Exception:
-                continue
-
-            for desc in entries:
-                if (
-                    backend.tier == 2
-                    and desc.vendor_id
-                    and desc.product_id
-                    and (desc.vendor_id, desc.product_id) in healthy_tier1_vid_pids
-                ):
+            for desc in _discover_safe(backend):
+                if _is_tier2_suppressed(backend, desc, healthy_tier1_vid_pids):
                     continue
-
                 discovered_ids.add(desc.device_id)
                 self._record_discovered_descriptor(desc)
-
                 if desc.protocol_id != "diagnostic" and desc.status in _OPENABLE_STATUSES:
                     session = self.open_device(desc, start_thread=start_thread)
                     if session is not None:
@@ -308,20 +299,13 @@ class DeviceManager:
         with self._lock:
             session = self._sessions.pop(device_id, None)
         if session is not None:
-            try:
-                session.stop()
-            except Exception:
-                pass
+            _stop_sessions_quietly((session,))
 
     def close_all(self) -> None:
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
-        for session in sessions:
-            try:
-                session.stop()
-            except Exception:
-                pass
+        _stop_sessions_quietly(sessions)
         for backend in self._backends:
             close_fn = getattr(backend, "close", None)
             if callable(close_fn):
