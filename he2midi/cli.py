@@ -13,7 +13,7 @@ import time
 from typing import Iterator, TextIO
 
 from . import __version__
-from .core.config import AppConfig, get_config_path, legacy_channel_index_from_source
+from .core.config import AppConfig, get_config_path
 from .core.diagnostics import (
     capture_hid_jsonl,
     collect_devices_report,
@@ -187,7 +187,7 @@ def _format_meter_lines(snap: EngineSnapshot, cfg: AppConfig, max_width: int) ->
         snap.key_label
         or binding.source.key_label
         or format_key_label(binding.source.key_id)
-        or f"key{legacy_channel_index_from_source(binding.source)}"
+        or "unbound"
     )
     dev_tag = snap.device_name or snap.input_backend or "none"
 

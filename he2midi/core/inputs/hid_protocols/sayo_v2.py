@@ -6,7 +6,13 @@ import struct
 
 from ..base import AnalogSample, DeviceStatus, InputDeviceDescriptor, TransportMode
 from ..hid_transport import HidDeviceInfo, HidHandle
-from .base import HidProtocolAdapter, build_stable_hid_device_id
+from .base import (
+    DEFAULT_POLL_TIMEOUT_MS,
+    HidProtocolAdapter,
+    PollResult,
+    build_stable_hid_device_id,
+    drain_stale_input,
+)
 
 SAYO_VID = 0x8089
 SAYO_USAGE_PAGE = 0xFF11
@@ -29,30 +35,6 @@ def build_sayo_v2_read_packet(cmd_id: int, index: int = 0, echo: int = 3) -> byt
     for i in range(0, 64, 2):
         total = (total + (buf[i] | (buf[i + 1] << 8))) & 0xFFFF
     struct.pack_into("<H", buf, 2, total)
-    return bytes(buf)
-
-
-def build_sayo_v2_reply_packet(
-    key_index: int,
-    travel_um: int,
-    max_travel_um: int = 3950,
-    raw_adc: int = 0,
-    rest_adc: int = 0,
-    bottom_adc: int = 0,
-    echo: int = 3,
-) -> bytes:
-    """Build a synthetic 64-byte SayoDevice API v2 cmd 0x1C reply (useful for fixtures/tests)."""
-    buf = bytearray(64)
-    buf[0] = SAYO_REPORT_ID
-    buf[1] = echo & 0xFF
-    struct.pack_into("<HBB", buf, 4, 28, CMD_ANALOG_KEY_INFO, key_index & 0xFF)
-    fields = [0] * 12
-    fields[0] = max(0, min(0xFFFF, int(raw_adc)))
-    fields[1] = max(0, min(0xFFFF, int(travel_um)))
-    fields[2] = max(0, min(0xFFFF, int(rest_adc)))
-    fields[3] = max(0, min(0xFFFF, int(bottom_adc)))
-    fields[9] = max(0, min(0xFFFF, int(max_travel_um)))
-    struct.pack_into("<12H", buf, 8, *fields)
     return bytes(buf)
 
 
@@ -95,12 +77,12 @@ class SayoV2Adapter(HidProtocolAdapter):
             key_count_hint=self._num_keys,
         )
 
+    def create_session_adapter(self, descriptor: InputDeviceDescriptor) -> "SayoV2Adapter":
+        return SayoV2Adapter(num_keys=self._num_keys)
+
     def initialize(self, handle: HidHandle) -> None:
         handle.set_nonblocking(True)
-        # Drain any stale queued packets before starting live polls (bounded)
-        for _ in range(32):
-            if not handle.read(64):
-                break
+        drain_stale_input(handle, max_reads=32)
 
     def _keys_for_watch_set(self, watched_keys: set[str] | None) -> list[int]:
         if watched_keys is None:
@@ -159,11 +141,12 @@ class SayoV2Adapter(HidProtocolAdapter):
         device_id: str,
         watched_keys: set[str] | None,
         timestamp: float,
-    ) -> list[AnalogSample]:
+    ) -> PollResult:
         keys_to_poll = self._keys_for_watch_set(watched_keys)
         if not keys_to_poll:
-            return []
+            return PollResult([], responded=True)
 
+        drain_stale_input(handle)
         for k in keys_to_poll:
             handle.write(self._poll_packets[k])
 
@@ -171,15 +154,14 @@ class SayoV2Adapter(HidProtocolAdapter):
         # Read available replies (draining interleaved 0xFF heartbeats or extra queued packets)
         max_reads = max(6, len(keys_to_poll) * 3 + 2)
         for _ in range(max_reads):
-            data = handle.read(64, timeout_ms=2)
+            data = handle.read(64, timeout_ms=DEFAULT_POLL_TIMEOUT_MS)
             if not data:
                 break
             sample = self.parse_reply_packet(data, device_id=device_id, timestamp=timestamp)
             if sample is not None:
                 latest_by_key[sample.key_id] = sample
                 if len(latest_by_key) >= len(keys_to_poll):
-                    # Check once more non-blocking? Keep reading only if queue isn't empty;
-                    # stopping once all polled keys answered keeps latency minimal.
                     break
 
-        return list(latest_by_key.values())
+        samples = list(latest_by_key.values())
+        return PollResult(samples, responded=bool(samples))

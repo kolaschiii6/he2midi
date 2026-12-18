@@ -96,7 +96,7 @@ Want to add support for a new Hall Effect keyboard or PID? Record a 5-second **p
    he2midi-cli capture --vid 0x31e3 --duration 5 --out my_keyboard.jsonl
    ```
    *(Optional filters: `--pid 0x1312`, `--usage-page 0xff53`, `--interface 2`.)*
-4. Open a GitHub issue or PR attaching `my_keyboard.jsonl` along with the exact keyboard model, firmware version, and which keys you pressed.
+4. Open a GitHub issue or PR attaching `my_keyboard.jsonl` along with the exact keyboard model, firmware version, and which keys you pressed. You can also contact me on [Discord](https://discord.com/users/361093658478510080) (@kolaschiii6) if you have any feedback or need help.
 
 ---
 

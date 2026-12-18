@@ -433,29 +433,3 @@ class AppConfig:
             return cfg, True
         except Exception:
             return cls(), False
-
-
-# Transitional helper for Milestone 2.1 legacy engine channel index mapping
-def legacy_channel_index_from_source(source: DeviceBindingRef) -> int:
-    """Derive a legacy integer channel_index from a v3 DeviceBindingRef."""
-    key_id = source.key_id
-    if key_id.startswith("vendor:sayo:"):
-        try:
-            return int(key_id.split(":")[-1])
-        except ValueError:
-            return 0
-    if key_id.startswith("gamepad:xinput:"):
-        parts = key_id.split(":")
-        if len(parts) == 4 and parts[3] in _XINPUT_AXES:
-            try:
-                return int(parts[2]) * 6 + _XINPUT_AXES.index(parts[3])
-            except ValueError:
-                return 0
-    if key_id.startswith("gamepad:dinput:"):
-        parts = key_id.split(":")
-        if len(parts) == 4 and parts[3] in _DINPUT_AXES:
-            try:
-                return 100 + int(parts[2]) * 6 + _DINPUT_AXES.index(parts[3])
-            except ValueError:
-                return 0
-    return 0

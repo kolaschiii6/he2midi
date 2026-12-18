@@ -22,13 +22,12 @@ from he2midi.core.inputs.hid_protocols.wooting import (
     WOOTING_V2_USAGE_PAGE,
     WOOTING_VID,
 )
-from he2midi.core.inputs.hid_transport import FakeHidTransport, HidDeviceInfo
+from he2midi.core.inputs.hid_transport import HidDeviceInfo
 from he2midi.core.inputs.manager import DeviceManager, create_default_device_manager
 from he2midi.core.inputs.wooting_sdk import (
     WOOTING_RESULT_DEVICE_DISCONNECTED,
     WOOTING_RESULT_FUNCTION_NOT_FOUND,
     CtypesWootingSdkClient,
-    FakeWootingSdkClient,
     WootingSdkBackend,
     WootingSdkDeviceInfo,
     WootingSdkError,
@@ -40,7 +39,11 @@ from he2midi.core.inputs.wooting_sdk import (
     is_compatible_binary,
     read_pe_machine,
 )
-from he2midi.core.midi.mock import MockMidiOut
+
+try:
+    from tests.fakes import FakeHidTransport, FakeWootingSdkClient, MockMidiOut
+except ImportError:  # pragma: no cover
+    from fakes import FakeHidTransport, FakeWootingSdkClient, MockMidiOut  # type: ignore[no-redef]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

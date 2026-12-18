@@ -15,9 +15,14 @@ from he2midi.core.inputs.base import (
     KeyId,
     TransportMode,
 )
-from he2midi.core.inputs.hid_transport import FakeHidHandle, FakeHidTransport, HidDeviceInfo
-from he2midi.core.midi import MidiPortInfo, MockMidiOut
+from he2midi.core.inputs.hid_transport import HidDeviceInfo
+from he2midi.core.midi import MidiPortInfo
 from he2midi.gui.tray import NullTrayController
+
+try:
+    from tests.fakes import FakeHidHandle, FakeHidTransport, MockMidiOut
+except ImportError:  # pragma: no cover
+    from fakes import FakeHidHandle, FakeHidTransport, MockMidiOut  # type: ignore[no-redef]
 
 
 class TestMidiBackends(unittest.TestCase):
@@ -138,7 +143,6 @@ class TestCrossPlatformImportSafety(unittest.TestCase):
             "he2midi.core.midi.base",
             "he2midi.core.midi.winmm",
             "he2midi.core.midi.rtmidi_backend",
-            "he2midi.core.midi.mock",
             "he2midi.core.inputs",
             "he2midi.core.inputs.base",
             "he2midi.core.inputs.hid_transport",
@@ -156,7 +160,6 @@ class TestCrossPlatformImportSafety(unittest.TestCase):
             "he2midi.core.inputs.keycodes",
             "he2midi.core.inputs.manager",
             "he2midi.core.inputs.gamepad_win",
-            "he2midi.core.inputs.sayo_hid",
             "he2midi.cli",
             "he2midi.gui.tray",
         ]

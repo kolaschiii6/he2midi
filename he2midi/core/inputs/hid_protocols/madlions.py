@@ -11,12 +11,19 @@ from __future__ import annotations
 
 from ..base import AnalogSample, DeviceStatus, InputDeviceDescriptor, TransportMode
 from ..hid_transport import HidDeviceInfo, HidHandle
-from ..keycodes import analogsense_scancode_to_key_id
-from .base import HidProtocolAdapter, build_stable_hid_device_id
+from ..keycodes import SC, analogsense_scancode_to_key_id
+from .base import (
+    DEFAULT_POLL_TIMEOUT_MS,
+    HidProtocolAdapter,
+    PollResult,
+    build_stable_hid_device_id,
+    drain_stale_input,
+)
 
 MADLIONS_VID = 0x373B
 MADLIONS_USAGE_PAGE = 0xFF60
 MADLIONS_USAGE = 0x61
+MADLIONS_REPLY_HEADER = b"\x02\x96\x1c"
 MADLIONS_MAX_TRAVEL = 350.0  # 0.01 mm units (3.50 mm full travel)
 MADLIONS_CHUNK_KEYS = 4
 MADLIONS_FALLBACK_SLOTS = 80
@@ -25,39 +32,22 @@ MAD60HE_PIDS = frozenset({0x1053, 0x1054, 0x1055, 0x1056, 0x105D})
 MAD68HE_PIDS = frozenset({0x1058, 0x1059, 0x105A, 0x105C, 0x1125})
 MAD68R_PIDS = frozenset({0x10A7})
 
-_NONE = 0x00
-_ESC = 0x29
-_1, _2, _3, _4, _5, _6, _7, _8, _9, _0 = 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27
-_MINS, _EQL, _BSPC, _TAB = 0x2D, 0x2E, 0x2A, 0x2B
-_Q, _W, _E, _R, _T, _Y, _U, _I, _O, _P = 0x14, 0x1A, 0x08, 0x15, 0x17, 0x1C, 0x18, 0x0C, 0x12, 0x13
-_LBRC, _RBRC, _BSLS = 0x2F, 0x30, 0x31
-_CAPS = 0x39
-_A, _S, _D, _F, _G, _H, _J, _K, _L = 0x04, 0x16, 0x07, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F
-_SCLN, _QUOT, _ENT = 0x33, 0x34, 0x28
-_LSFT, _RSFT = 0xE1, 0xE5
-_Z, _X, _C, _V, _B, _N, _M = 0x1D, 0x1B, 0x06, 0x19, 0x05, 0x11, 0x10
-_COMM, _DOT, _SLSH = 0x36, 0x37, 0x38
-_LCTL, _LGUI, _LALT, _SPC, _RALT, _RGUI, _CTX, _RCTL = 0xE0, 0xE3, 0xE2, 0x2C, 0xE6, 0xE7, 0x65, 0xE4
-_INS, _DEL, _PGUP, _PGDN = 0x49, 0x4C, 0x4B, 0x4E
-_UP, _DOWN, _LEFT, _RIGHT = 0x52, 0x51, 0x50, 0x4F
-_FN = 0x409
-
 # 5 x 14 = 70 matrix positions
 LAYOUT_MADLIONS_MAD60HE: tuple[int, ...] = (
-    _ESC,  _1,    _2,    _3,    _4,    _5,    _6,    _7,    _8,    _9,    _0,    _MINS, _EQL,  _BSPC,
-    _TAB,  _Q,    _W,    _E,    _R,    _T,    _Y,    _U,    _I,    _O,    _P,    _LBRC, _RBRC, _BSLS,
-    _CAPS, _A,    _S,    _D,    _F,    _G,    _H,    _J,    _K,    _L,    _SCLN, _QUOT, _NONE, _ENT,
-    _LSFT, _NONE, _Z,    _X,    _C,    _V,    _B,    _N,    _M,    _COMM, _DOT,  _SLSH, _NONE, _RSFT,
-    _LCTL, _LGUI, _LALT, _NONE, _NONE, _NONE, _SPC,  _NONE, _NONE, _RGUI, _RALT, _CTX,  _RCTL, _FN,
+    SC.ESC,  SC.K1,   SC.K2,   SC.K3,   SC.K4,   SC.K5,   SC.K6,   SC.K7,   SC.K8,   SC.K9,   SC.K0,   SC.MINS, SC.EQL,  SC.BSPC,
+    SC.TAB,  SC.Q,    SC.W,    SC.E,    SC.R,    SC.T,    SC.Y,    SC.U,    SC.I,    SC.O,    SC.P,    SC.LBRC, SC.RBRC, SC.BSLS,
+    SC.CAPS, SC.A,    SC.S,    SC.D,    SC.F,    SC.G,    SC.H,    SC.J,    SC.K,    SC.L,    SC.SCLN, SC.QUOT, SC.NONE, SC.ENT,
+    SC.LSFT, SC.NONE, SC.Z,    SC.X,    SC.C,    SC.V,    SC.B,    SC.N,    SC.M,    SC.COMM, SC.DOT,  SC.SLSH, SC.NONE, SC.RSFT,
+    SC.LCTL, SC.LGUI, SC.LALT, SC.NONE, SC.NONE, SC.NONE, SC.SPC,  SC.NONE, SC.NONE, SC.RGUI, SC.RALT, SC.CTX,  SC.RCTL, SC.FN,
 )
 
 # 5 x 15 = 75 matrix positions
 LAYOUT_MADLIONS_MAD68HE: tuple[int, ...] = (
-    _ESC,  _1,    _2,    _3,    _4,    _5,    _6,    _7,    _8,    _9,    _0,    _MINS, _EQL,  _BSPC, _INS,
-    _TAB,  _Q,    _W,    _E,    _R,    _T,    _Y,    _U,    _I,    _O,    _P,    _LBRC, _RBRC, _BSLS, _DEL,
-    _CAPS, _A,    _S,    _D,    _F,    _G,    _H,    _J,    _K,    _L,    _SCLN, _QUOT, _NONE, _ENT,  _PGUP,
-    _LSFT, _NONE, _Z,    _X,    _C,    _V,    _B,    _N,    _M,    _COMM, _DOT,  _SLSH, _RSFT, _UP,   _PGDN,
-    _LCTL, _LGUI, _LALT, _NONE, _NONE, _NONE, _SPC,  _NONE, _NONE, _RALT, _FN,   _RCTL, _LEFT, _DOWN, _RIGHT,
+    SC.ESC,  SC.K1,   SC.K2,   SC.K3,   SC.K4,   SC.K5,   SC.K6,   SC.K7,   SC.K8,   SC.K9,   SC.K0,   SC.MINS, SC.EQL,  SC.BSPC, SC.INS,
+    SC.TAB,  SC.Q,    SC.W,    SC.E,    SC.R,    SC.T,    SC.Y,    SC.U,    SC.I,    SC.O,    SC.P,    SC.LBRC, SC.RBRC, SC.BSLS, SC.DEL,
+    SC.CAPS, SC.A,    SC.S,    SC.D,    SC.F,    SC.G,    SC.H,    SC.J,    SC.K,    SC.L,    SC.SCLN, SC.QUOT, SC.NONE, SC.ENT,  SC.PGUP,
+    SC.LSFT, SC.NONE, SC.Z,    SC.X,    SC.C,    SC.V,    SC.B,    SC.N,    SC.M,    SC.COMM, SC.DOT,  SC.SLSH, SC.RSFT, SC.UP,   SC.PGDN,
+    SC.LCTL, SC.LGUI, SC.LALT, SC.NONE, SC.NONE, SC.NONE, SC.SPC,  SC.NONE, SC.NONE, SC.RALT, SC.FN,   SC.RCTL, SC.LEFT, SC.DOWN, SC.RIGHT,
 )
 
 
@@ -69,21 +59,6 @@ def build_madlions_poll_request(offset: int, count: int = MADLIONS_CHUNK_KEYS) -
     buf[3] = 0x1C
     buf[7] = offset & 0xFF
     buf[8] = max(1, min(MADLIONS_CHUNK_KEYS, int(count))) & 0xFF
-    return bytes(buf)
-
-
-def build_madlions_reply_packet(travels: list[int], offset: int = 0) -> bytes:
-    """Build a synthetic 32-byte Madlions chunk reply packet (up to 4 keys, big-endian u16)."""
-    buf = bytearray(32)
-    buf[0] = 0x02
-    buf[1] = 0x96
-    buf[2] = 0x1C
-    buf[6] = offset & 0xFF
-    for i, travel in enumerate(travels[:MADLIONS_CHUNK_KEYS]):
-        clamped = max(0, min(0xFFFF, int(travel)))
-        pos = 7 + (i * 5) + 3
-        buf[pos] = (clamped >> 8) & 0xFF
-        buf[pos + 1] = clamped & 0xFF
     return bytes(buf)
 
 
@@ -120,7 +95,7 @@ class MadlionsAdapter(HidProtocolAdapter):
         self._key_id_to_index: dict[str, int] = {}
         if layout is not None:
             for idx, sc in enumerate(layout):
-                if sc != _NONE:
+                if sc != SC.NONE:
                     kid = analogsense_scancode_to_key_id(sc)
                     if kid is not None and kid not in self._key_id_to_index:
                         self._key_id_to_index[kid] = idx
@@ -131,7 +106,7 @@ class MadlionsAdapter(HidProtocolAdapter):
     def _index_to_key_id(self, idx: int) -> str:
         if self._layout is not None and 0 <= idx < len(self._layout):
             sc = self._layout[idx]
-            if sc != _NONE:
+            if sc != SC.NONE:
                 mapped = analogsense_scancode_to_key_id(sc)
                 if mapped is not None:
                     return mapped
@@ -161,7 +136,7 @@ class MadlionsAdapter(HidProtocolAdapter):
             return None
         model_name, layout = _model_and_layout_for_pid(info.product_id)
         key_count = (
-            sum(1 for sc in layout if sc != _NONE)
+            sum(1 for sc in layout if sc != SC.NONE)
             if layout is not None
             else MADLIONS_FALLBACK_SLOTS
         )
@@ -188,9 +163,7 @@ class MadlionsAdapter(HidProtocolAdapter):
         handle.set_nonblocking(True)
         self._scan_offset = 0
         self._active_keys.clear()
-        for _ in range(16):
-            if not handle.read(64):
-                break
+        drain_stale_input(handle, max_reads=16)
 
     def poll_once(
         self,
@@ -198,11 +171,12 @@ class MadlionsAdapter(HidProtocolAdapter):
         device_id: str,
         watched_keys: set[str] | None,
         timestamp: float,
-    ) -> list[AnalogSample]:
+    ) -> PollResult:
         if watched_keys is not None:
+            self._active_keys.intersection_update(watched_keys)
             chunk_offsets = self._chunk_offsets_for_watched(watched_keys)
             if not chunk_offsets:
-                return []
+                return PollResult([], responded=True)
         else:
             chunk_offsets = [self._scan_offset]
             self._scan_offset += MADLIONS_CHUNK_KEYS
@@ -213,9 +187,20 @@ class MadlionsAdapter(HidProtocolAdapter):
         any_replied = False
 
         for offset in chunk_offsets:
+            drain_stale_input(handle)
             handle.write(build_madlions_poll_request(offset, MADLIONS_CHUNK_KEYS))
-            data = handle.read(64, timeout_ms=2)
-            if not data or len(data) < 27:
+
+            expected_offset = offset & 0xFF
+            data: bytes | None = None
+            for _ in range(6):
+                raw = handle.read(64, timeout_ms=DEFAULT_POLL_TIMEOUT_MS)
+                if not raw:
+                    break
+                pkt = bytes(raw)
+                if len(pkt) >= 27 and pkt[:3] == MADLIONS_REPLY_HEADER and pkt[6] == expected_offset:
+                    data = pkt
+                    break
+            if data is None:
                 continue
             any_replied = True
 
@@ -230,7 +215,7 @@ class MadlionsAdapter(HidProtocolAdapter):
                 is_known_empty = (
                     self._layout is not None
                     and idx < len(self._layout)
-                    and self._layout[idx] == _NONE
+                    and self._layout[idx] == SC.NONE
                 )
                 is_watched = watched_keys is not None and key_id in watched_keys
                 was_active = key_id in self._active_keys
@@ -257,5 +242,4 @@ class MadlionsAdapter(HidProtocolAdapter):
                     )
                 )
 
-        self.last_poll_responded = any_replied
-        return samples
+        return PollResult(samples, responded=any_replied)

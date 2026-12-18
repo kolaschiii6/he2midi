@@ -3,9 +3,20 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
 
 from ..base import AnalogSample, DeviceStatus, InputDeviceDescriptor, TransportMode
 from ..hid_transport import HidDeviceInfo, HidHandle
+
+DEFAULT_POLL_TIMEOUT_MS = 10
+
+
+@dataclass(frozen=True, slots=True)
+class PollResult:
+    """Immutable outcome of one polled HID adapter cycle."""
+
+    samples: list[AnalogSample] = field(default_factory=list)
+    responded: bool = False
 
 
 def build_stable_hid_device_id(info: HidDeviceInfo) -> str:
@@ -14,6 +25,37 @@ def build_stable_hid_device_id(info: HidDeviceInfo) -> str:
     if serial:
         return f"hid:{info.vendor_id:04x}:{info.product_id:04x}:{serial}"
     return f"hid:{info.vendor_id:04x}:{info.product_id:04x}:if{info.interface_number}"
+
+
+def drain_stale_input(handle: HidHandle, report_size: int = 64, max_reads: int = 8) -> int:
+    """Drain up to `max_reads` stale queued HID input reports without blocking."""
+    drained = 0
+    for _ in range(max_reads):
+        if not handle.read(report_size, timeout_ms=0):
+            break
+        drained += 1
+    return drained
+
+
+def emit_released_samples(
+    active_keys: set[str],
+    current_keys: set[str],
+    device_id: str,
+    raw_unit: str,
+    timestamp: float,
+) -> list[AnalogSample]:
+    """Emit explicit 0.0 release samples for keys that dropped out of the active set."""
+    return [
+        AnalogSample(
+            device_id=device_id,
+            key_id=released_key,
+            normalized=0.0,
+            raw_value=0.0,
+            raw_unit=raw_unit,
+            timestamp=timestamp,
+        )
+        for released_key in sorted(active_keys - current_keys)
+    ]
 
 
 class HidProtocolAdapter(ABC):
@@ -29,7 +71,6 @@ class HidProtocolAdapter(ABC):
     silent_read_limit: int | None = None
     silent_status: DeviceStatus = DeviceStatus.NEEDS_VENDOR_SOFTWARE
     silent_message: str = ""
-    last_poll_responded: bool = False
     busy_message: str = (
         "Device HID interface is busy or occupied by another app. "
         "Close any vendor configurator or WebHID browser tab and reconnect."
@@ -69,6 +110,6 @@ class HidProtocolAdapter(ABC):
         device_id: str,
         watched_keys: set[str] | None,
         timestamp: float,
-    ) -> list[AnalogSample]:
+    ) -> PollResult:
         """Perform one bounded read-only poll cycle for POLLED devices."""
-        return []
+        return PollResult()

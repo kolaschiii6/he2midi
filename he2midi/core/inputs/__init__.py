@@ -9,7 +9,6 @@ from .base import (
     DeviceStatus,
     InputDeviceDescriptor,
     KeyId,
-    LegacyAnalogInputBackend,
     SampleCallback,
     StatusCallback,
     TransportMode,
@@ -17,7 +16,7 @@ from .base import (
 from .gamepad_win import GamepadDeviceSession, GamepadPoller, GamepadWinBackend
 from .hardware_db import HARDWARE_DB, HardwareEntry, build_diagnostic_descriptor, lookup_hardware
 from .hid_backend import HidBackend, HidDeviceSession
-from .hid_transport import FakeHidHandle, FakeHidTransport, HidApiTransport, HidDeviceInfo, HidHandle, HidTransport
+from .hid_transport import HidApiTransport, HidDeviceInfo, HidHandle, HidTransport
 from .keycodes import (
     analogsense_scancode_to_key_id,
     format_hid_usage_label,
@@ -27,7 +26,6 @@ from .keycodes import (
 from .manager import DeviceManager, create_default_device_manager
 from .wooting_sdk import (
     CtypesWootingSdkClient,
-    FakeWootingSdkClient,
     WootingSdkBackend,
     WootingSdkClient,
     WootingSdkDeviceInfo,
@@ -48,9 +46,6 @@ __all__ = [
     "DeviceManager",
     "DeviceSession",
     "DeviceStatus",
-    "FakeHidHandle",
-    "FakeHidTransport",
-    "FakeWootingSdkClient",
     "GamepadDeviceSession",
     "GamepadPoller",
     "GamepadWinBackend",
@@ -64,7 +59,6 @@ __all__ = [
     "HidTransport",
     "InputDeviceDescriptor",
     "KeyId",
-    "LegacyAnalogInputBackend",
     "SampleCallback",
     "StatusCallback",
     "TransportMode",

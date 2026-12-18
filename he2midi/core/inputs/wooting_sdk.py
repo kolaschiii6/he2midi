@@ -495,78 +495,6 @@ class CtypesWootingSdkClient:
             return readings
 
 
-class FakeWootingSdkClient:
-    """Deterministic in-memory Wooting SDK client for hardware-free unit & integration tests."""
-
-    def __init__(
-        self,
-        devices: Sequence[WootingSdkDeviceInfo] | None = None,
-        *,
-        library_path: str = "C:/Program Files/WootingAnalogPlugins/wooting_analog_wrapper.dll",
-        init_error: WootingSdkError | None = None,
-    ) -> None:
-        self._devices: list[WootingSdkDeviceInfo] = list(devices or [])
-        self._library_path = library_path
-        self._init_error = init_error
-        self._initialised = False
-        self._buffers: dict[int, list[dict[int, float] | Exception]] = {}
-        self._current_state: dict[int, dict[int, float]] = {}
-        self.init_calls = 0
-        self.uninit_calls = 0
-
-    @property
-    def library_path(self) -> str:
-        return self._library_path
-
-    @property
-    def is_initialised(self) -> bool:
-        return self._initialised
-
-    def set_devices(self, devices: Sequence[WootingSdkDeviceInfo]) -> None:
-        self._devices = list(devices)
-
-    def push_frame(self, device_id: int, readings: dict[int, float]) -> None:
-        self._buffers.setdefault(device_id, []).append(dict(readings))
-
-    def push_error(self, device_id: int, exc: Exception) -> None:
-        self._buffers.setdefault(device_id, []).append(exc)
-
-    def set_state(self, device_id: int, readings: dict[int, float]) -> None:
-        self._current_state[device_id] = dict(readings)
-
-    def initialise(self) -> int:
-        self.init_calls += 1
-        if self._init_error is not None:
-            raise self._init_error
-        self._initialised = True
-        return len(self._devices)
-
-    def uninitialise(self) -> None:
-        self.uninit_calls += 1
-        self._initialised = False
-
-    def get_connected_devices(self) -> list[WootingSdkDeviceInfo]:
-        if not self._initialised:
-            return []
-        return list(self._devices)
-
-    def read_full_buffer_device(self, device_id: int, max_keys: int = 64) -> dict[int, float]:
-        if not self._initialised:
-            raise WootingSdkError(
-                "SDK uninitialised",
-                code=WOOTING_RESULT_UNINITIALIZED,
-                status=DeviceStatus.DISCONNECTED,
-            )
-        queue = self._buffers.get(device_id)
-        if queue:
-            nxt = queue.pop(0)
-            if isinstance(nxt, Exception):
-                raise nxt
-            self._current_state[device_id] = dict(nxt)
-            return dict(nxt)
-        return dict(self._current_state.get(device_id, {}))
-
-
 class WootingSdkSession(DeviceSession):
     """Isolated polling session for one device exposed by the optional Tier 2 Wooting SDK."""
 
@@ -650,6 +578,14 @@ class WootingSdkSession(DeviceSession):
         """Perform one deterministic poll against the Wooting SDK buffer."""
         if not self._running:
             return []
+
+        with self._lock:
+            watched = None if self._watched_keys is None else set(self._watched_keys)
+
+        # Empty watched set means no bindings are listening to this device right now
+        if watched is not None and len(watched) == 0:
+            return []
+
         ts = self._clock() if now is None else float(now)
 
         try:
@@ -660,9 +596,6 @@ class WootingSdkSession(DeviceSession):
         except Exception as exc:
             self._emit_safe_release_and_disconnect(ts, DeviceStatus.DISCONNECTED, str(exc))
             return []
-
-        with self._lock:
-            watched = None if self._watched_keys is None else set(self._watched_keys)
 
         current_by_key: dict[str, AnalogSample] = {}
         for hid_code, value in readings.items():

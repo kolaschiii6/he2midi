@@ -133,26 +133,3 @@ class AnalogInputBackend(ABC):
     @abstractmethod
     def create_session(self, descriptor: InputDeviceDescriptor) -> DeviceSession:
         """Instantiate a DeviceSession for a discovered descriptor."""
-
-
-# ---------------------------------------------------------------------------
-# Transitional v0.1 legacy interface (retained until Milestone 2.2 refactors
-# SayoHidBackend, GamepadWinBackend, and MidiEngine to DeviceSession).
-# ---------------------------------------------------------------------------
-
-class LegacyAnalogInputBackend(ABC):
-    """Legacy single-device polling interface used by v0.1 backends during Milestone 2.1."""
-
-    name: str = "base"
-
-    @abstractmethod
-    def open(self) -> bool:
-        """Open connection to hardware/OS API. Returns True if at least one device is ready."""
-
-    @abstractmethod
-    def close(self) -> None:
-        """Release hardware handles."""
-
-    @abstractmethod
-    def read_channels(self) -> dict[int, float]:
-        """Return mapping of channel_index -> raw analog value."""

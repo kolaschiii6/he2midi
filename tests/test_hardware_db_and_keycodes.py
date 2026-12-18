@@ -7,13 +7,18 @@ import unittest
 from he2midi.core.inputs.base import DeviceStatus
 from he2midi.core.inputs.hardware_db import build_diagnostic_descriptor, lookup_hardware
 from he2midi.core.inputs.hid_backend import HidBackend
-from he2midi.core.inputs.hid_transport import FakeHidTransport, HidDeviceInfo
+from he2midi.core.inputs.hid_transport import HidDeviceInfo
 from he2midi.core.inputs.keycodes import (
     analogsense_scancode_to_key_id,
     format_hid_usage_label,
     format_key_label,
     hid_key_id,
 )
+
+try:
+    from tests.fakes import FakeHidTransport
+except ImportError:  # pragma: no cover
+    from fakes import FakeHidTransport  # type: ignore[no-redef]
 
 
 class TestKeycodes(unittest.TestCase):

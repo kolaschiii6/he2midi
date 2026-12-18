@@ -18,11 +18,12 @@ from typing import Callable
 from ..base import AnalogSample, DeviceStatus, InputDeviceDescriptor, TransportMode
 from ..hid_transport import HidDeviceInfo, HidHandle
 from ..keycodes import analogsense_scancode_to_key_id
-from .base import HidProtocolAdapter, build_stable_hid_device_id
+from .base import HidProtocolAdapter, build_stable_hid_device_id, emit_released_samples
 
 RAZER_VID = 0x1532
 RAZER_ANALOG_USAGE_PAGE = 0x0001
-RAZER_ANALOG_USAGE = 0x0000
+# Standard Generic Desktop usages that never carry Razer analog reports.
+_RAZER_EXCLUDED_GENERIC_DESKTOP_USAGES = frozenset({0x0006, 0x0007, 0x0080})
 
 RAZER_REPORT_ID_V2 = 7
 RAZER_REPORT_ID_V3 = 11
@@ -224,35 +225,6 @@ def razer_scancode_to_key_id(scancode: int) -> str | None:
     return f"matrix:{scancode}"
 
 
-def build_razer_v2_report(entries: list[tuple[int, int]], report_size: int = 23) -> bytes:
-    """Build a synthetic Razer Huntsman V2 / Mini Analog Report ID 7 packet."""
-    buf = bytearray(max(report_size, 1 + len(entries) * 2))
-    buf[0] = RAZER_REPORT_ID_V2
-    offset = 1
-    for scancode, value in entries:
-        if offset + 2 > len(buf):
-            break
-        buf[offset] = scancode & 0xFF
-        buf[offset + 1] = max(0, min(255, int(value)))
-        offset += 2
-    return bytes(buf)
-
-
-def build_razer_v3_report(entries: list[tuple[int, int]], report_size: int = 46) -> bytes:
-    """Build a synthetic Razer Huntsman V3 Pro series Report ID 11 packet."""
-    buf = bytearray(max(report_size, 1 + len(entries) * 3))
-    buf[0] = RAZER_REPORT_ID_V3
-    offset = 1
-    for idx, (scancode, value) in enumerate(entries):
-        if offset + 3 > len(buf):
-            break
-        buf[offset] = scancode & 0xFF
-        buf[offset + 1] = max(0, min(255, int(value)))
-        buf[offset + 2] = idx & 0xFF
-        offset += 3
-    return bytes(buf)
-
-
 class RazerHidAdapter(HidProtocolAdapter):
     """Windows-only push HID adapter for Razer Huntsman V2 Analog / Mini / V3 Pro keyboards."""
 
@@ -288,12 +260,21 @@ class RazerHidAdapter(HidProtocolAdapter):
         return detect_razer_synapse_running()
 
     def match(self, info: HidDeviceInfo) -> InputDeviceDescriptor | None:
-        if (
-            info.vendor_id != RAZER_VID
-            or info.product_id not in RAZER_ANALOG_PIDS
-            or info.usage_page != RAZER_ANALOG_USAGE_PAGE
-            or info.usage != RAZER_ANALOG_USAGE
-        ):
+        # NOTE: Exact Windows hidapi (usage_page, usage) collection attributes for
+        # Report ID 7/11 still require physical-device verification. Match plausible
+        # Generic Desktop (excluding standard Keyboard/Keypad/System Control) and
+        # vendor-defined (>= 0xFF00) collections on known analog PIDs.
+        if info.vendor_id != RAZER_VID or info.product_id not in RAZER_ANALOG_PIDS:
+            return None
+
+        is_plausible_collection = (
+            (
+                info.usage_page == RAZER_ANALOG_USAGE_PAGE
+                and info.usage not in _RAZER_EXCLUDED_GENERIC_DESKTOP_USAGES
+            )
+            or info.usage_page >= 0xFF00
+        )
+        if not is_plausible_collection:
             return None
 
         model_name = RAZER_ANALOG_PIDS[info.product_id]
@@ -381,17 +362,6 @@ class RazerHidAdapter(HidProtocolAdapter):
 
         samples = list(current_by_key.values())
         current_keys = set(current_by_key.keys())
-        for released_key in sorted(self._active_keys - current_keys):
-            samples.append(
-                AnalogSample(
-                    device_id=device_id,
-                    key_id=released_key,
-                    normalized=0.0,
-                    raw_value=0.0,
-                    raw_unit="u8",
-                    timestamp=timestamp,
-                )
-            )
-
+        samples.extend(emit_released_samples(self._active_keys, current_keys, device_id, "u8", timestamp))
         self._active_keys = current_keys
         return samples

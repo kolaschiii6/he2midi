@@ -8,7 +8,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from he2midi.core.inputs.hid_transport import FakeHidHandle, HidDeviceInfo
+from he2midi.core.inputs.hid_transport import HidDeviceInfo
+
+try:
+    from tests.fakes import FakeHidHandle
+except ImportError:  # pragma: no cover
+    from fakes import FakeHidHandle  # type: ignore[no-redef]
 
 
 class VirtualClock:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import errno
+import os
 import sys
 import threading
 import time
@@ -25,6 +27,47 @@ from .hid_protocols import HID_PROTOCOL_ADAPTERS, HidProtocolAdapter
 from .hid_transport import HidApiTransport, HidHandle, HidTransport
 
 
+def _is_hid_permission_error(path_bytes: bytes, exc: BaseException, platform: str) -> bool:
+    """Classify HID open failures caused by missing OS permissions rather than WebHID locks."""
+    if isinstance(exc, PermissionError):
+        return True
+    err_no = getattr(exc, "errno", None)
+    if err_no in (errno.EACCES, errno.EPERM):
+        return True
+
+    msg = str(exc).lower()
+    if platform.startswith("linux"):
+        if "permission" in msg:
+            return True
+        path_str = path_bytes.decode("utf-8", errors="ignore")
+        if path_str and os.path.exists(path_str) and not os.access(path_str, os.R_OK | os.W_OK):
+            return True
+        return False
+
+    if platform == "darwin":
+        return "open failed" in msg or "not permitted" in msg or "permission" in msg
+
+    return False
+
+
+def _permission_denied_message(product_name: str, platform: str) -> str:
+    if platform.startswith("linux"):
+        return (
+            f"Permission denied opening {product_name}. "
+            "Add a udev rule granting read/write access to /dev/hidraw* and reconnect."
+        )
+    if platform == "darwin":
+        return (
+            f"Permission denied opening {product_name}. "
+            "Enable Input Monitoring permission in System Settings -> Privacy & Security "
+            "(or close any WebHID browser tab) and reconnect."
+        )
+    return (
+        f"Permission denied opening {product_name}. "
+        "Check udev rules (Linux) or Input Monitoring permissions (macOS)."
+    )
+
+
 class HidDeviceSession(DeviceSession):
     """Runs isolated push-drain or bounded-poll I/O for a single Direct HID device."""
 
@@ -35,12 +78,14 @@ class HidDeviceSession(DeviceSession):
         transport: HidTransport,
         clock: Callable[[], float] = time.perf_counter,
         read_timeout_ms: int = 5,
+        platform: str | None = None,
     ) -> None:
         self._descriptor = descriptor
         self._adapter = adapter
         self._transport = transport
         self._clock = clock
         self._read_timeout_ms = read_timeout_ms
+        self._platform = platform
 
         self._handle: HidHandle | None = None
         self._on_samples: SampleCallback | None = None
@@ -53,7 +98,7 @@ class HidDeviceSession(DeviceSession):
         self._status: DeviceStatus = descriptor.status
         self._status_message: str = descriptor.status_message
         self._consecutive_misses: int = 0
-        self._consecutive_empty_push_reads: int = 0
+        self._consecutive_non_analog_reads: int = 0
         self._ever_received_samples: bool = False
 
     @property
@@ -82,21 +127,19 @@ class HidDeviceSession(DeviceSession):
         self._on_status = on_status
         self._stop_event.clear()
         self._consecutive_misses = 0
-        self._consecutive_empty_push_reads = 0
+        self._consecutive_non_analog_reads = 0
         self._ever_received_samples = False
 
         path = self._descriptor.os_path
         path_bytes = path if isinstance(path, bytes) else str(path).encode("utf-8")
+        plat = self._platform if self._platform is not None else sys.platform
         try:
             handle = self._transport.open_path(path_bytes)
-        except PermissionError as exc:
-            msg = (
-                f"Permission denied opening {self._descriptor.product_name}. "
-                "Check udev rules (Linux) or Input Monitoring permissions (macOS)."
-            )
-            self._set_status(DeviceStatus.PERMISSION_DENIED, msg)
-            raise DeviceBackendError(msg, status=DeviceStatus.PERMISSION_DENIED) from exc
         except OSError as exc:
+            if _is_hid_permission_error(path_bytes, exc, plat):
+                msg = _permission_denied_message(self._descriptor.product_name, plat)
+                self._set_status(DeviceStatus.PERMISSION_DENIED, msg)
+                raise DeviceBackendError(msg, status=DeviceStatus.PERMISSION_DENIED) from exc
             msg = self._adapter.busy_message
             self._set_status(DeviceStatus.BUSY_IN_USE, msg)
             raise DeviceBusyError(msg) from exc
@@ -180,13 +223,13 @@ class HidDeviceSession(DeviceSession):
             )
             return []
 
-    def _handle_push_empty_read(self) -> None:
+    def _handle_non_analog_push_read(self) -> None:
         limit = self._adapter.silent_read_limit
         if limit is None or self._ever_received_samples:
             return
-        self._consecutive_empty_push_reads += 1
+        self._consecutive_non_analog_reads += 1
         if (
-            self._consecutive_empty_push_reads >= limit
+            self._consecutive_non_analog_reads >= limit
             and self._status != self._adapter.silent_status
         ):
             self._set_status(
@@ -198,7 +241,7 @@ class HidDeviceSession(DeviceSession):
         report_size = max(1, int(self._adapter.read_report_size))
         first = handle.read(report_size, timeout_ms=self._read_timeout_ms)
         if not first:
-            self._handle_push_empty_read()
+            # Push keyboards emit nothing while idle; empty reads must never trip vendor-SW warnings.
             return []
 
         latest_by_key: dict[str, AnalogSample] = {}
@@ -218,13 +261,18 @@ class HidDeviceSession(DeviceSession):
         samples = list(latest_by_key.values())
         if samples:
             self._ever_received_samples = True
-            self._consecutive_empty_push_reads = 0
+            self._consecutive_non_analog_reads = 0
             if self._status == self._adapter.silent_status and self._status != DeviceStatus.READY:
+                self._descriptor = replace(
+                    self._descriptor,
+                    status=DeviceStatus.READY,
+                    status_message="",
+                )
                 self._set_status(DeviceStatus.READY, "")
             if self._on_samples is not None:
                 self._on_samples(samples)
         elif not self._ever_received_samples:
-            self._handle_push_empty_read()
+            self._handle_non_analog_push_read()
         return samples
 
     def _step_polled(self, handle: HidHandle, ts: float) -> list[AnalogSample]:
@@ -235,21 +283,19 @@ class HidDeviceSession(DeviceSession):
         if watched is not None and len(watched) == 0:
             return []
 
-        self._adapter.last_poll_responded = False
-        samples = self._adapter.poll_once(
+        result = self._adapter.poll_once(
             handle=handle,
             device_id=self._descriptor.device_id,
             watched_keys=watched,
             timestamp=ts,
         )
-        responded = bool(samples) or bool(self._adapter.last_poll_responded)
-        if responded:
+        if result.responded or result.samples:
             self._consecutive_misses = 0
             if self._status == DeviceStatus.BUSY_IN_USE:
                 self._set_status(self._descriptor.status, self._descriptor.status_message)
-            if samples and self._on_samples is not None:
-                self._on_samples(samples)
-            return samples
+            if result.samples and self._on_samples is not None:
+                self._on_samples(result.samples)
+            return result.samples
 
         self._consecutive_misses += 1
         if (
@@ -369,4 +415,5 @@ class HidBackend(AnalogInputBackend):
             adapter=session_adapter,
             transport=self._transport,
             clock=self._clock,
+            platform=self._platform,
         )

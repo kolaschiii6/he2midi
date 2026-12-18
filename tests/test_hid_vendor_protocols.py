@@ -28,25 +28,39 @@ from he2midi.core.inputs.hid_protocols import (
     WootingV1Adapter,
     WootingV2Adapter,
 )
-from he2midi.core.inputs.hid_protocols.drunkdeer import build_drunkdeer_reply_chunks
-from he2midi.core.inputs.hid_protocols.keychron import (
-    build_keychron_full_replies,
-    build_keychron_single_reply,
-    build_keychron_version_reply,
-)
-from he2midi.core.inputs.hid_protocols.madlions import build_madlions_reply_packet
-from he2midi.core.inputs.hid_protocols.nuphy import build_nuphy_report
-from he2midi.core.inputs.hid_protocols.razer_hid import build_razer_v2_report, build_razer_v3_report
-from he2midi.core.inputs.hid_protocols.sayo_v2 import build_sayo_v2_reply_packet
-from he2midi.core.inputs.hid_protocols.wooting import build_wooting_v2_report
-from he2midi.core.inputs.hid_transport import FakeHidHandle, FakeHidTransport, HidDeviceInfo
+from he2midi.core.inputs.hid_transport import HidDeviceInfo
 from he2midi.core.inputs.manager import DeviceManager
-from he2midi.core.midi import MockMidiOut
 
 try:
+    from tests.fakes import FakeHidHandle, FakeHidTransport, MockMidiOut
     from tests.hid_fixture_harness import FakeGamepadPoller, VirtualClock, load_hid_fixture
+    from tests.protocol_builders import (
+        build_drunkdeer_reply_chunks,
+        build_keychron_full_replies,
+        build_keychron_single_reply,
+        build_keychron_version_reply,
+        build_madlions_reply_packet,
+        build_nuphy_report,
+        build_razer_v2_report,
+        build_razer_v3_report,
+        build_sayo_v2_reply_packet,
+        build_wooting_v2_report,
+    )
 except ImportError:  # pragma: no cover
+    from fakes import FakeHidHandle, FakeHidTransport, MockMidiOut  # type: ignore[no-redef]
     from hid_fixture_harness import FakeGamepadPoller, VirtualClock, load_hid_fixture  # type: ignore[no-redef]
+    from protocol_builders import (  # type: ignore[no-redef]
+        build_drunkdeer_reply_chunks,
+        build_keychron_full_replies,
+        build_keychron_single_reply,
+        build_keychron_version_reply,
+        build_madlions_reply_packet,
+        build_nuphy_report,
+        build_razer_v2_report,
+        build_razer_v3_report,
+        build_sayo_v2_reply_packet,
+        build_wooting_v2_report,
+    )
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "hid"
 
@@ -434,17 +448,25 @@ class TestDrunkDeerAdapter(unittest.TestCase):
             elif idx == 3:
                 self.assertEqual(snaps["a"].cc_value, 0)
 
-    def test_drunkdeer_63byte_stripped_report_and_idle_stability(self) -> None:
-        # 63-byte chunks (WebHID report-ID stripped) must decode identically
+    def test_drunkdeer_rejects_non_report_id_04_and_keeps_idle_stability(self) -> None:
+        # Non-0x04 / 63-byte stripped packets must be rejected rather than mis-decoded
         adapter = DrunkDeerAdapter()
         handle = FakeHidHandle(
             on_write=lambda _pkt: build_drunkdeer_reply_chunks({64: 20}, include_report_id=False)
         )
-        samples = adapter.poll_once(handle, "hid:352d:2383:DD", watched_keys=None, timestamp=1.0)
-        self.assertTrue(adapter.last_poll_responded)
-        self.assertEqual(len(samples), 1)
-        self.assertEqual(samples[0].key_id, "hid:07:04")
-        self.assertAlmostEqual(samples[0].normalized, 0.5, places=4)
+        res_bad = adapter.poll_once(handle, "hid:352d:2383:DD", watched_keys=None, timestamp=1.0)
+        self.assertFalse(res_bad.responded)
+        self.assertEqual(res_bad.samples, [])
+
+        # Valid 64-byte Report ID 0x04 chunks decode cleanly with PollResult.responded=True
+        ok_handle = FakeHidHandle(
+            on_write=lambda _pkt: build_drunkdeer_reply_chunks({64: 20}, include_report_id=True)
+        )
+        res_ok = adapter.poll_once(ok_handle, "hid:352d:2383:DD", watched_keys=None, timestamp=1.0)
+        self.assertTrue(res_ok.responded)
+        self.assertEqual(len(res_ok.samples), 1)
+        self.assertEqual(res_ok.samples[0].key_id, "hid:07:04")
+        self.assertAlmostEqual(res_ok.samples[0].normalized, 0.5, places=4)
 
         # Idle valid replies (all zeros, watched_keys=None) must NOT trigger BUSY_IN_USE
         dev_info = HidDeviceInfo(
@@ -629,9 +651,10 @@ class TestKeychronAdapter(unittest.TestCase):
         v3_adapter.initialize(v3_handle)
         self.assertEqual(v3_adapter.am_version, 3)
         self.assertFalse(v3_adapter.has_custom_firmware)
-        s = v3_adapter.poll_once(v3_handle, "hid:3434:0b10:V3", watched_keys={"hid:07:04"}, timestamp=1.0)
-        self.assertEqual(len(s), 1)
-        self.assertAlmostEqual(s[0].normalized, 1.0, places=4)
+        res = v3_adapter.poll_once(v3_handle, "hid:3434:0b10:V3", watched_keys={"hid:07:04"}, timestamp=1.0)
+        self.assertTrue(res.responded)
+        self.assertEqual(len(res.samples), 1)
+        self.assertAlmostEqual(res.samples[0].normalized, 1.0, places=4)
 
     def test_keychron_custom_analogsense_firmware_upgrades_to_ready_and_push_parse(self) -> None:
         loaded = load_hid_fixture(FIXTURES_DIR / "keychron_he.jsonl", scenario="custom_analogsense_fw")
@@ -682,13 +705,20 @@ class TestKeychronAdapter(unittest.TestCase):
             elif idx == 2:
                 self.assertEqual(snaps["iso_bsls"].cc_value, 0)
 
-        # Also verify unsolicited 4-chunk push parsing (parse_input_report) on Lemokey P1 HE ISO
+        # Also verify polled full-matrix AnalogSense custom firmware on Lemokey P1 HE ISO
         lemokey = KeychronAdapter(vendor_id=0x362D, product_id=0x0611)
-        chunks = build_keychron_full_replies({61: 235, 57: 118})
-        out = []
-        for pkt in chunks:
-            out = lemokey.parse_input_report(pkt, "hid:362d:0611:LP1", timestamp=1.0)
-        by_kid = {s.key_id: s for s in out}
+        lemokey_replies = [
+            [build_keychron_version_reply(am_version=4, custom_firmware=True)],
+            build_keychron_full_replies({61: 235, 57: 118}),
+        ]
+        lemokey_handle = FakeHidHandle(
+            on_write=lambda _pkt: lemokey_replies.pop(0) if lemokey_replies else []
+        )
+        lemokey.initialize(lemokey_handle)
+        self.assertTrue(lemokey.has_custom_firmware)
+        res_lp1 = lemokey.poll_once(lemokey_handle, "hid:362d:0611:LP1", watched_keys=None, timestamp=1.0)
+        self.assertTrue(res_lp1.responded)
+        by_kid = {s.key_id: s for s in res_lp1.samples}
         self.assertAlmostEqual(by_kid["hid:07:64"].normalized, 1.0, places=4)
         self.assertAlmostEqual(by_kid["hid:07:32"].normalized, 118 / 235.0, places=4)
 
@@ -947,8 +977,9 @@ class TestRazerHidAdapter(unittest.TestCase):
         self.assertEqual(descs_no_syn[0].status, DeviceStatus.NEEDS_VENDOR_SOFTWARE)
         self.assertIn("synapse", descs_no_syn[0].status_message.lower())
 
-        # 2) Windows with unknown Synapse state -> silent reads trigger NEEDS_VENDOR_SOFTWARE,
-        #    then incoming Report ID 7 auto-recovers to READY!
+        # 2) Windows with unknown Synapse state -> empty idle reads must NOT trigger warning,
+        #    non-analog packets (e.g. Report ID 1) trigger NEEDS_VENDOR_SOFTWARE,
+        #    and incoming Report ID 7 auto-recovers to READY!
         handle = FakeHidHandle()
         win_unknown = HidBackend(
             transport=FakeHidTransport(devices=[razer_info], handles={razer_info.path: handle}),
@@ -957,14 +988,21 @@ class TestRazerHidAdapter(unittest.TestCase):
         )
         manager = DeviceManager([win_unknown])
         manager.open_all_ready(start_thread=False)
-        for i in range(5):
+        for i in range(10):
             manager.step_all_sessions(float(i) * 0.01)
+        st_idle, _ = manager.get_device_status("hid:1532:0266:RZ-TEST")
+        self.assertEqual(st_idle, DeviceStatus.READY)
+
+        # Non-analog Report ID 1 packets increment the non-analog counter -> NEEDS_VENDOR_SOFTWARE
+        for i in range(5):
+            handle.push_input_report(bytes([0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00]))
+            manager.step_all_sessions(0.10 + float(i) * 0.01)
         st, msg = manager.get_device_status("hid:1532:0266:RZ-TEST")
         self.assertEqual(st, DeviceStatus.NEEDS_VENDOR_SOFTWARE)
         self.assertIn("synapse", msg.lower())
 
         handle.push_input_report(build_razer_v2_report([(0x3A, 200)]))
-        manager.step_all_sessions(0.10)
+        manager.step_all_sessions(0.20)
         st_rec, _ = manager.get_device_status("hid:1532:0266:RZ-TEST")
         self.assertEqual(st_rec, DeviceStatus.READY)
 
