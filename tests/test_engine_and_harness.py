@@ -70,6 +70,9 @@ class _DummyPushAdapter(HidProtocolAdapter):
             raw_unit="u8",
         )
 
+    def initialize(self, handle) -> None:
+        handle.set_nonblocking(True)
+
     def parse_input_report(
         self,
         report: bytes,

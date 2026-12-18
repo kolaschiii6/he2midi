@@ -97,7 +97,7 @@ class NuPhyAdapter(HidProtocolAdapter):
         return NuPhyAdapter(product_id=descriptor.product_id)
 
     def initialize(self, handle: HidHandle) -> None:
-        handle.set_nonblocking(False)
+        handle.set_nonblocking(True)
 
     def parse_input_report(
         self,
@@ -157,11 +157,13 @@ class NuPhyAdapter(HidProtocolAdapter):
                         timestamp=timestamp,
                     )
                 ]
-            if report[6] == 0 and 0 < report[7] <= 200:
+            value_u16 = (report[4] << 8) | report[5]
+            if value_u16 > 0:
+                normalized = min(1.0, float(value_u16) / 1600.0)
+            elif report[6] == 0 and report[7] > 0:
                 normalized = min(1.0, float(report[7]) / 200.0)
             else:
-                value_u16 = (report[4] << 8) | report[5]
-                normalized = min(1.0, float(value_u16) / 1600.0) if value_u16 > 0 else 0.0
+                normalized = 0.0
 
         return [
             AnalogSample(

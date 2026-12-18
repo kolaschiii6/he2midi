@@ -25,6 +25,7 @@ from he2midi.core.config import (
     DspConfig,
     MidiTargetConfig,
 )
+from he2midi.core.diagnostics import DiagnosticBanner, select_primary_diagnostic
 from he2midi.core.engine import SMART_BIND_AUTO_LOCK_DELTA, MidiEngine
 from he2midi.core.inputs.base import DeviceBackendError, DeviceBusyError, DeviceStatus
 from he2midi.core.inputs.gamepad_win import GamepadWinBackend
@@ -37,8 +38,10 @@ from he2midi.core.inputs.hid_protocols import (
     PollResult,
     RazerHidAdapter,
     SayoV2Adapter,
+    WootingV1Adapter,
+    WootingV2Adapter,
 )
-from he2midi.core.inputs.hid_protocols.base import DEFAULT_POLL_TIMEOUT_MS
+from he2midi.core.inputs.hid_protocols.base import DEFAULT_POLL_TIMEOUT_MS, drain_stale_input
 from he2midi.core.inputs.hid_protocols.keychron import (
     KEYCHRON_HANDSHAKE_TIMEOUT_MS,
     LAYOUT_KEYCHRON_K2_HE_ISO,
@@ -46,7 +49,7 @@ from he2midi.core.inputs.hid_protocols.keychron import (
     LAYOUT_LEMOKEY_P1_HE_ISO,
 )
 from he2midi.core.inputs.hid_protocols.wooting import WOOTING_V2_USAGE_PAGE, WOOTING_VID
-from he2midi.core.inputs.hid_transport import HidDeviceInfo
+from he2midi.core.inputs.hid_transport import HidApiTransport, HidDeviceInfo
 from he2midi.core.inputs.keycodes import SC
 from he2midi.core.inputs.manager import DeviceManager
 from he2midi.core.inputs.wooting_sdk import (
@@ -335,7 +338,7 @@ class TestPushHidWootingSdkAndPermissions(unittest.TestCase):
             vendor_id=0x1532,
             product_id=0x0266,
             usage_page=0x0001,
-            usage=0x0002,
+            usage=0x0000,
             interface_number=1,
             manufacturer_string="Razer",
             product_string="Razer Huntsman V2 Analog",
@@ -364,10 +367,14 @@ class TestPushHidWootingSdkAndPermissions(unittest.TestCase):
         adapter = RazerHidAdapter(synapse_detector=lambda: True)
         cases = [
             (0x0001, 0x0000, True),   # Generic Desktop usage 0
-            (0x0001, 0x0002, True),   # Generic Desktop non-keyboard usage
             (0xFF00, 0x0001, True),   # Vendor-defined page
+            (0x0001, 0x0001, False),  # Pointer (excluded)
+            (0x0001, 0x0002, False),  # Mouse (excluded)
+            (0x0001, 0x0004, False),  # Joystick (excluded)
+            (0x0001, 0x0005, False),  # Gamepad (excluded)
             (0x0001, 0x0006, False),  # Standard Keyboard (excluded)
             (0x0001, 0x0007, False),  # Standard Keypad (excluded)
+            (0x0001, 0x0008, False),  # Multi-axis Controller (excluded)
             (0x0001, 0x0080, False),  # System Control (excluded)
             (0x000C, 0x0001, False),  # Consumer Control (excluded)
         ]
@@ -426,7 +433,7 @@ class TestPushHidWootingSdkAndPermissions(unittest.TestCase):
         self.assertEqual(dm_idle.get_device_status(did)[0], DeviceStatus.READY)
 
         # V2 Report ID 7 also promotes from NEEDS_VENDOR_SOFTWARE -> READY
-        v2_info = HidDeviceInfo(b"fake://rz-v2", 0x1532, 0x0266, 0x0001, 0x0002, 1, "Razer", "Huntsman V2", "RZ-V2")
+        v2_info = HidDeviceInfo(b"fake://rz-v2", 0x1532, 0x0266, 0x0001, 0x0000, 1, "Razer", "Huntsman V2", "RZ-V2")
         h_v2 = FakeHidHandle()
         dm_v2 = DeviceManager(
             [
@@ -475,12 +482,12 @@ class TestPushHidWootingSdkAndPermissions(unittest.TestCase):
             self.assertEqual(ctx_lin.exception.status, DeviceStatus.PERMISSION_DENIED)
             self.assertIn("udev", str(ctx_lin.exception).lower())
 
-        # macOS: OSError("open failed") -> PERMISSION_DENIED with Input Monitoring guidance
+        # macOS: explicit IOKit permission detail -> PERMISSION_DENIED with Input Monitoring guidance
         info_mac = _make_info(b"IOService:/AppleUSB/hid0")
         backend_mac = HidBackend(
             transport=FakeHidTransport(
                 devices=[info_mac],
-                handles={info_mac.path: OSError("open failed")},
+                handles={info_mac.path: OSError("open failed: IOHIDDeviceOpen failed: (0xE00002E2) not permitted")},
             ),
             platform="darwin",
         )
@@ -489,6 +496,19 @@ class TestPushHidWootingSdkAndPermissions(unittest.TestCase):
             sess_mac.open_handle(lambda _s: None, lambda _d, _st, _m: None)
         self.assertEqual(ctx_mac.exception.status, DeviceStatus.PERMISSION_DENIED)
         self.assertIn("input monitoring", str(ctx_mac.exception).lower())
+
+        # macOS: generic "open failed" / exclusive lock -> BUSY_IN_USE (not PERMISSION_DENIED)
+        backend_mac_busy = HidBackend(
+            transport=FakeHidTransport(
+                devices=[info_mac],
+                handles={info_mac.path: OSError("open failed: (0xE00002C5) exclusive access")},
+            ),
+            platform="darwin",
+        )
+        sess_mac_busy = backend_mac_busy.create_session(backend_mac_busy.discover()[0])
+        with self.assertRaises(DeviceBusyError) as ctx_mac_busy:
+            sess_mac_busy.open_handle(lambda _s: None, lambda _d, _st, _m: None)
+        self.assertEqual(ctx_mac_busy.exception.status, DeviceStatus.BUSY_IN_USE)
 
         # Windows: OSError("open failed") -> BUSY_IN_USE (not PERMISSION_DENIED)
         info_win = _make_info(b"\\\\?\\hid#vid_31e3")
@@ -528,14 +548,18 @@ class TestPushHidWootingSdkAndPermissions(unittest.TestCase):
         self.assertAlmostEqual(s_v2[0].raw_value, 1.8, places=4)
         self.assertEqual(s_v2[0].raw_unit, "mm")
 
-        # 2) Scale-independent 8-bit report[7] / 200.0 (when report[6] == 0 and 0 < report[7] <= 200)
-        pkt_8bit = build_nuphy_report(0x0004, value_u16=400, travel_u16=100, max_travel_u16=0)
+        # 2) Fallback to 8-bit report[7] / 200.0 when value_u16 == 0 and report[6] == 0 (clamps cleanly > 200)
+        pkt_8bit = build_nuphy_report(0x0004, value_u16=0, travel_u16=100, max_travel_u16=0)
         s_8bit = unknown.parse_input_report(pkt_8bit, "hid:19f5:6199:NP", timestamp=2.0)
         self.assertAlmostEqual(s_8bit[0].normalized, 0.5, places=4)
         self.assertEqual(s_8bit[0].raw_unit, "norm")
 
-        # 3) 1600-scale bytes 4..5 does NOT clamp at 50% (800 / 1600.0 == 0.5, not 1.0!)
-        pkt_1600 = build_nuphy_report(0x0004, value_u16=800, travel_u16=0, max_travel_u16=0)
+        pkt_8bit_over = build_nuphy_report(0x0004, value_u16=0, travel_u16=201, max_travel_u16=0)
+        s_8bit_over = unknown.parse_input_report(pkt_8bit_over, "hid:19f5:6199:NP", timestamp=2.5)
+        self.assertAlmostEqual(s_8bit_over[0].normalized, 1.0, places=4)
+
+        # 3) 1600-scale bytes 4..5 preferred when > 0 and does NOT drop at report[7] == 201
+        pkt_1600 = build_nuphy_report(0x0004, value_u16=800, travel_u16=201, max_travel_u16=0)
         s_1600 = unknown.parse_input_report(pkt_1600, "hid:19f5:6199:NP", timestamp=3.0)
         self.assertAlmostEqual(s_1600[0].normalized, 0.5, places=4)
 
@@ -811,7 +835,7 @@ class TestAtomicConfigEngineAndCliFixes(unittest.TestCase):
             vendor_id=0x1532,
             product_id=0x0266,
             usage_page=0x0001,
-            usage=0x0002,
+            usage=0x0000,
             interface_number=1,
             manufacturer_string="Razer",
             product_string="Razer Huntsman V2 Analog",
@@ -1095,6 +1119,428 @@ class TestGuiThreadSafetyTrayAndCodebaseHealth(unittest.TestCase):
             text = raw.decode("utf-8")
             for tok in mojibake_tokens:
                 self.assertNotIn(tok, text, f"Mojibake marker {tok!r} found in {py_file}")
+
+
+class TestPostHardeningBugfixes(unittest.TestCase):
+    def test_push_hid_nonblocking_drain_and_fake_handle_blocking_guard(self) -> None:
+        # 1) FakeHidHandle must fail loud on timeout_ms=0 while nonblocking=False
+        blocking_handle = FakeHidHandle()
+        with self.assertRaises(AssertionError):
+            blocking_handle.read(64, timeout_ms=0)
+
+        # drain_stale_input() switches handle to nonblocking before draining
+        stale_handle = FakeHidHandle(read_queue=[bytes([1] * 64), bytes([2] * 64)])
+        self.assertEqual(drain_stale_input(stale_handle), 2)
+        self.assertTrue(stale_handle.nonblocking)
+
+        # All push adapters set nonblocking=True in initialize()
+        for adapter in (
+            WootingV2Adapter(),
+            WootingV1Adapter(),
+            NuPhyAdapter(product_id=0x6120),
+            RazerHidAdapter(product_id=0x0266, synapse_detector=lambda: True),
+        ):
+            h = FakeHidHandle()
+            adapter.initialize(h)
+            self.assertTrue(h.nonblocking, f"{adapter.protocol_id} must set nonblocking=True")
+
+        # Full push session step_once() drains cleanly after a single report without tripping blocking guard
+        info = HidDeviceInfo(
+            b"fake://w-nb", WOOTING_VID, 0x1312, WOOTING_V2_USAGE_PAGE, 1, 2, "Wooting", "Wooting 60HE", "WNB"
+        )
+        h_push = FakeHidHandle(read_queue=[bytes([0, 0x04, 0x01, 0xFF] + [0] * 60)])
+        backend = HidBackend(transport=FakeHidTransport(devices=[info], handles={info.path: h_push}))
+        sess = backend.create_session(backend.discover()[0])
+        sess.open_handle(lambda _s: None, lambda _d, _st, _m: None)
+        samples = sess.step_once(now=1.0)
+        self.assertEqual(len(samples), 1)
+        self.assertTrue(h_push.nonblocking)
+
+    def test_tier1_to_tier2_fallback_watches_resolves_and_closes_duplicate_on_recovery(self) -> None:
+        clock = VirtualClock(0.0)
+        wooting_info = HidDeviceInfo(
+            b"fake://w-rec", WOOTING_VID, 0x1312, WOOTING_V2_USAGE_PAGE, 1, 2, "Wooting", "Wooting 60HE", "WREC"
+        )
+        transport = FakeHidTransport(
+            devices=[wooting_info],
+            handles={wooting_info.path: OSError("busy in webhid")},
+        )
+        sdk_client = FakeWootingSdkClient(
+            devices=[WootingSdkDeviceInfo(10, WOOTING_VID, 0x1312, "Wooting", "Wooting 60HE (SDK)")]
+        )
+        sdk_client.set_state(10, {0x04: 0.80})
+        dm = DeviceManager(
+            [HidBackend(transport=transport, clock=clock, platform="win32"), WootingSdkBackend(client=sdk_client, clock=clock)],
+            clock=clock,
+        )
+        cfg = AppConfig(
+            bindings=[
+                BindingConfig(
+                    id="primary",
+                    enabled=True,
+                    source=DeviceBindingRef(
+                        backend="hid",
+                        protocol_id="wooting_v2",
+                        device_id="hid:31e3:1312:WREC",
+                        vendor_id=WOOTING_VID,
+                        product_id=0x1312,
+                        key_id="hid:07:04",
+                        raw_unit="u10",
+                    ),
+                    dsp=DspConfig(deadzone_start=0.0, deadzone_end=0.0, smoothing_ms=0.0, max_midi_hz=0.0),
+                    midi=MidiTargetConfig(channel=1, cc_number=11),
+                )
+            ]
+        )
+        midi = MockMidiOut(supports_virtual=True)
+        engine = MidiEngine(cfg, midi=midi, device_manager=dm, clock=clock)
+        self.assertTrue(engine.connect_midi())
+        self.assertTrue(engine.connect_input(start_threads=False))
+
+        # Tier 2 fallback session must receive the saved Tier 1 binding's watched key and drive MIDI CC
+        sdk_did = next(did for did in dm._sessions if did.startswith("wooting_sdk:"))
+        self.assertEqual(dm._sessions[sdk_did]._watched_keys, {"hid:07:04"})  # type: ignore[attr-defined]
+        dm.step_all_sessions(clock.now())
+        engine.tick(clock.now())
+        self.assertGreater(engine.snapshot.cc_value, 90)
+        self.assertTrue(any(m.cc_number == 11 and m.value > 90 for m in midi.messages))
+
+        # Tier 1 recovers -> open_all_ready() stops and pops duplicate running Tier 2 session
+        tier2_sess = dm._sessions[sdk_did]
+        transport.handles[wooting_info.path] = FakeHidHandle()
+        self.assertTrue(engine.reconnect_inputs(start_threads=False, force_reset_unhealthy=True))
+        self.assertNotIn(sdk_did, dm._sessions)
+        self.assertNotIn(sdk_did, dm._descriptors)
+        self.assertFalse(tier2_sess.is_running)
+        self.assertIn("hid:31e3:1312:WREC", dm._sessions)
+
+    def test_razer_sibling_adoption_and_diagnostic_suppression(self) -> None:
+        clock = VirtualClock(0.0)
+        # Composite Razer keyboard with two plausible collections sharing (VID, PID, serial)
+        rz_c1 = HidDeviceInfo(b"fake://rz-c1", 0x1532, 0x02A6, 0x0001, 0x0000, 1, "Razer", "Huntsman V3 Pro", "RZ-SIB")
+        rz_c2 = HidDeviceInfo(b"fake://rz-c2", 0x1532, 0x02A6, 0xFF00, 0x0001, 2, "Razer", "Huntsman V3 Pro", "RZ-SIB")
+        h1 = FakeHidHandle()
+        h2 = FakeHidHandle()
+        dm = DeviceManager(
+            [
+                HidBackend(
+                    transport=FakeHidTransport(devices=[rz_c1, rz_c2], handles={rz_c1.path: h1, rz_c2.path: h2}),
+                    adapters=[RazerHidAdapter(synapse_detector=lambda: False)],
+                    clock=clock,
+                    platform="win32",
+                )
+            ],
+            clock=clock,
+        )
+        engine = MidiEngine(AppConfig(), midi=MockMidiOut(supports_virtual=True), device_manager=dm, clock=clock)
+        self.assertFalse(engine.connect_input(start_threads=False))
+        self.assertEqual(engine.snapshot.device_id, "hid:1532:02a6:RZ-SIB")
+        self.assertFalse(engine.snapshot.input_connected)
+
+        # Report ID 11 arrives on sibling #2 -> unbound engine adopts #2 and suppresses #1's warning banner
+        h2.push_input_report(build_razer_v3_report([(0x3A, 220)]))
+        dm.step_all_sessions(clock.now())
+        self.assertTrue(engine.snapshot.input_connected)
+        self.assertEqual(engine.snapshot.device_id, "hid:1532:02a6:RZ-SIB#2")
+        self.assertEqual(engine.snapshot.device_status, DeviceStatus.READY)
+        self.assertIsNone(engine.get_diagnostic_banner(platform="win32"))
+
+        # Sibling BUSY_IN_USE sharing (VID, PID, serial) with READY sibling is also suppressed
+        descs = dm.get_descriptors()
+        banner = select_primary_diagnostic(
+            descs,
+            {
+                "hid:1532:02a6:RZ-SIB": (DeviceStatus.BUSY_IN_USE, "locked"),
+                "hid:1532:02a6:RZ-SIB#2": (DeviceStatus.READY, ""),
+            },
+            active_device_id="hid:1532:02a6:RZ-SIB#2",
+            active_connected=True,
+            platform="win32",
+        )
+        self.assertIsNone(banner)
+
+    def test_hid_transport_error_detail_linux_libusb_and_engine_permission_denied(self) -> None:
+        # 1) HidApiTransport.open_path attaches dev.error() detail to re-raised OSError
+        class _FakeCythonDev:
+            def open_path(self, _path: bytes) -> None:
+                raise OSError("open failed")
+
+            def error(self) -> str:
+                return "LIBUSB_ERROR_ACCESS: Access denied"
+
+        fake_hid_mod = type("hid", (), {"device": _FakeCythonDev})()
+        with patch.dict(sys.modules, {"hid": fake_hid_mod}):
+            with self.assertRaises(OSError) as ctx:
+                HidApiTransport().open_path(b"0001:000a:02")
+        self.assertIn("LIBUSB_ERROR_ACCESS", str(ctx.exception))
+
+        # 2) Linux libusb bus:addr:if path checks /dev/bus/usb/<bus>/<addr> via os.access
+        info_usb = HidDeviceInfo(
+            b"0001:000a:02", WOOTING_VID, 0x1312, WOOTING_V2_USAGE_PAGE, 1, 2, "Wooting", "Wooting 60HE", "W-USB"
+        )
+        backend_usb = HidBackend(
+            transport=FakeHidTransport(devices=[info_usb], handles={info_usb.path: OSError("open failed")}),
+            platform="linux",
+        )
+        sess_usb = backend_usb.create_session(backend_usb.discover()[0])
+        with (
+            patch("he2midi.core.inputs.hid_backend.os.path.exists", side_effect=lambda p: p == "/dev/bus/usb/001/010"),
+            patch("he2midi.core.inputs.hid_backend.os.access", return_value=False),
+        ):
+            with self.assertRaises(DeviceBackendError) as ctx_usb:
+                sess_usb.open_handle(lambda _s: None, lambda _d, _st, _m: None)
+        self.assertEqual(ctx_usb.exception.status, DeviceStatus.PERMISSION_DENIED)
+
+        # 3) MidiEngine treats PERMISSION_DENIED as unhealthy (triggers safe-release and disconnects snapshot)
+        engine = MidiEngine(AppConfig(), midi=MockMidiOut(supports_virtual=True), device_manager=DeviceManager([]))
+        engine.snapshot.input_connected = True
+        engine._on_device_status("hid:31e3:1312:W-USB", DeviceStatus.PERMISSION_DENIED, "Permission denied")
+        self.assertFalse(engine.snapshot.input_connected)
+        self.assertIn("hid:31e3:1312:W-USB", engine._pending_safe_release)
+
+    def test_config_save_retries_windows_lock_and_engine_shutdown_blocks_reopen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg = AppConfig()
+            real_replace = os.replace
+            attempts = [0]
+
+            def _flaky_replace(src, dst) -> None:
+                attempts[0] += 1
+                if attempts[0] < 3:
+                    err = PermissionError("sharing violation")
+                    err.winerror = 32  # type: ignore[attr-defined]
+                    raise err
+                real_replace(src, dst)
+
+            with (
+                patch("he2midi.core.config.os.replace", side_effect=_flaky_replace),
+                patch("he2midi.core.config.time.sleep") as mock_sleep,
+            ):
+                cfg.save(cfg_path)
+            self.assertEqual(attempts[0], 3)
+            self.assertEqual(mock_sleep.call_count, 2)
+            self.assertTrue(cfg_path.exists())
+
+        # Once engine.stop() runs, connect_input() / open_all_ready() / _run_blocking_learn() exit without reopening
+        wooting_info = HidDeviceInfo(
+            b"fake://w-stop", WOOTING_VID, 0x1312, WOOTING_V2_USAGE_PAGE, 1, 2, "Wooting", "Wooting 60HE", "WSTOP"
+        )
+        dm = DeviceManager(
+            [HidBackend(transport=FakeHidTransport(devices=[wooting_info], handles={wooting_info.path: FakeHidHandle()}))]
+        )
+        engine = MidiEngine(AppConfig(), midi=MockMidiOut(supports_virtual=True), device_manager=dm)
+        engine.stop()
+        self.assertFalse(engine.connect_input(start_threads=False))
+        self.assertEqual(dm.open_all_ready(start_thread=False), [])
+        self.assertEqual(dm._sessions, {})
+        ok, _ = engine._run_blocking_learn(duration_sec=1.0, auto_lock_delta=0.35, force_custom_range=None)
+        self.assertFalse(ok)
+
+    def test_drunkdeer_validates_reply_opcode_b7_and_ignores_non_b7_packets(self) -> None:
+        adapter = DrunkDeerAdapter()
+        valid_chunks = build_drunkdeer_reply_chunks({64: 20}, include_report_id=True)
+        # Verify fixture builder emits 0xB7 (not 0xB6)
+        for idx, pkt in enumerate(valid_chunks):
+            self.assertEqual(pkt[0], 0x04)
+            self.assertEqual(pkt[1], 0xB7)
+            self.assertEqual(pkt[4], idx)
+
+        # Echoed 0xB6 poll packets or other Report ID 0x04 packets must be rejected
+        echo_b6 = bytearray(valid_chunks[0])
+        echo_b6[1] = 0xB6
+        other_op = bytearray(valid_chunks[1])
+        other_op[1] = 0xA1
+
+        handle_bad = FakeHidHandle(on_write=lambda _pkt: [bytes(echo_b6), bytes(other_op)])
+        res_bad = adapter.poll_once(handle_bad, "hid:352d:2383:DD", watched_keys=None, timestamp=1.0)
+        self.assertFalse(res_bad.responded)
+        self.assertEqual(res_bad.samples, [])
+
+        # Interleaved non-0xB7 packets must be ignored without aborting valid 04 B7 chunk sequence
+        interleaved = [bytes(echo_b6), valid_chunks[0], bytes(other_op), valid_chunks[1], valid_chunks[2]]
+        handle_ok = FakeHidHandle(on_write=lambda _pkt: list(interleaved))
+        res_ok = adapter.poll_once(handle_ok, "hid:352d:2383:DD", watched_keys=None, timestamp=2.0)
+        self.assertTrue(res_ok.responded)
+        self.assertEqual(len(res_ok.samples), 1)
+        self.assertAlmostEqual(res_ok.samples[0].normalized, 0.5, places=4)
+
+    def test_smart_bind_sdk_zero_baseline_and_no_stale_gamepad_seed(self) -> None:
+        clock = VirtualClock(0.0)
+        sdk_client = FakeWootingSdkClient(
+            devices=[WootingSdkDeviceInfo(42, 0xCAFE, 0x0042, "CustomHE", "Exotic HE")]
+        )
+        gp_poller = FakeGamepadPoller(
+            xinput={0: {"lt": 0.0, "rt": 0.0, "lx": 0.5, "ly": 0.5, "rx": 0.5, "ry": 0.5}}
+        )
+        dm = DeviceManager(
+            [WootingSdkBackend(client=sdk_client, clock=clock), GamepadWinBackend(poller=gp_poller, clock=clock)],
+            clock=clock,
+        )
+        engine = MidiEngine(AppConfig(), midi=MockMidiOut(supports_virtual=True), device_manager=dm, clock=clock)
+        engine.connect_input(start_threads=False)
+
+        # Cache a frozen non-zero gamepad sample before Smart Bind
+        gp_poller.xinput[0]["lt"] = 0.90
+        dm.set_watched_keys(None)
+        dm.step_all_sessions(clock.now())
+        # Release LT back to 0.0 before starting Smart Bind
+        gp_poller.xinput[0]["lt"] = 0.0
+
+        self.assertTrue(engine.begin_learn_capture(auto_lock_delta=SMART_BIND_AUTO_LOCK_DELTA, start_threads=False))
+        # Stale cached gamepad LT=0.90 must NOT be seeded into capture -> moving to 0.0 does not false-lock
+        dm.step_all_sessions(clock.now())
+        self.assertFalse(engine.is_learn_locked())
+
+        # Fast Wooting SDK press starting directly at 0.80 must lock immediately via zero_rest_baseline
+        clock.advance(0.01)
+        sdk_client.set_state(42, {0x04: 0.80})
+        dm.step_all_sessions(clock.now())
+        self.assertTrue(engine.is_learn_locked())
+        ok, _ = engine.finish_learn_capture()
+        self.assertTrue(ok)
+        self.assertEqual(engine.config.active_binding.source.backend, "wooting_sdk")
+        self.assertEqual(engine.config.active_binding.source.key_id, "hid:07:04")
+
+    def test_keychron_lazy_handshake_retry_promotes_to_ready(self) -> None:
+        info = HidDeviceInfo(
+            b"fake://kc-lazy", 0x3434, 0x0B10, 0xFF60, 0x61, 1, "Keychron", "Keychron Q1 HE", "KC-LAZY"
+        )
+        # First write (initialize handshake) times out; retry during poll_once succeeds with custom firmware
+        reply_batches = [
+            [],
+            [build_keychron_version_reply(am_version=4, custom_firmware=True)],
+            build_keychron_full_replies({61: 118}),
+        ]
+        handle = FakeHidHandle(on_write=lambda _pkt: reply_batches.pop(0) if reply_batches else [])
+        dm = DeviceManager(
+            [HidBackend(transport=FakeHidTransport(devices=[info], handles={info.path: handle}))]
+        )
+        opened = dm.open_all_ready(start_thread=False)
+        did = opened[0].device_id
+        self.assertEqual(dm.get_device_status(did)[0], DeviceStatus.POLLING_STOCK_WARNING)
+
+        dm.set_watched_keys(None)
+        samples = dm.step_all_sessions(now=1.0)
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(dm.get_device_status(did)[0], DeviceStatus.READY)
+        desc = dm.get_descriptor(did)
+        self.assertIsNotNone(desc)
+        assert desc is not None
+        self.assertEqual(desc.status, DeviceStatus.READY)
+
+    def test_release_active_midi_before_config_reset_clears_stuck_cc_and_gate(self) -> None:
+        clock = VirtualClock(0.0)
+        sayo_info = HidDeviceInfo(
+            b"fake://sayo-rel", 0x8089, 0x0009, 0xFF11, 1, 2, "SayoDevice", "SayoDevice O3C", "SAYO-REL"
+        )
+        sayo_handle = FakeHidHandle(
+            on_write=lambda pkt: [build_sayo_v2_reply_packet(pkt[7], travel_um=3950, max_travel_um=3950)]
+        )
+        dm = DeviceManager(
+            [HidBackend(transport=FakeHidTransport(devices=[sayo_info], handles={sayo_info.path: sayo_handle}), clock=clock)],
+            clock=clock,
+        )
+        cfg = AppConfig(
+            bindings=[
+                BindingConfig(
+                    id="primary",
+                    enabled=True,
+                    source=DeviceBindingRef(
+                        backend="hid",
+                        protocol_id="sayo_v2",
+                        device_id="hid:8089:0009:SAYO-REL",
+                        key_id="vendor:sayo:0",
+                        raw_unit="um",
+                    ),
+                    dsp=DspConfig(
+                        deadzone_start=0.0,
+                        deadzone_end=0.0,
+                        smoothing_ms=0.0,
+                        max_midi_hz=0.0,
+                        mode="latch",
+                        cc_min=10,
+                        cc_max=127,
+                        gate_enabled=True,
+                        gate_cc=20,
+                    ),
+                    midi=MidiTargetConfig(channel=2, cc_number=74),
+                )
+            ]
+        )
+        midi = MockMidiOut(supports_virtual=True)
+        engine = MidiEngine(cfg, midi=midi, device_manager=dm, clock=clock)
+        self.assertTrue(engine.connect_midi())
+        self.assertTrue(engine.connect_input(start_threads=False))
+        dm.step_all_sessions(clock.now())
+        engine.tick(clock.now())
+        self.assertEqual(engine.snapshot.cc_value, 127)
+        self.assertEqual(engine.snapshot.gate_value, 127)
+
+        midi.messages.clear()
+        engine.release_active_midi()
+        cfg.reset_to_defaults()
+        engine.reset_state_after_config_reset()
+
+        self.assertIn((2, 74, 10), [(m.channel, m.cc_number, m.value) for m in midi.messages])
+        self.assertIn((2, 20, 0), [(m.channel, m.cc_number, m.value) for m in midi.messages])
+
+    def test_gui_ui_key_tracks_secondary_banner_and_close_handles_save_error(self) -> None:
+        try:
+            from he2midi.gui.app import He2MidiApp
+        except ImportError:  # pragma: no cover
+            return
+
+        stub = He2MidiApp.__new__(He2MidiApp)
+        stub.cfg = AppConfig()
+        stub._closing = False
+        stub._poll_after_id = None
+        stub._save_debounce_after_id = None
+        stub._bind_dialog = None
+
+        class _DummyEngine:
+            def __init__(self) -> None:
+                self.snapshot = MidiEngine(AppConfig(), midi=MockMidiOut(), device_manager=DeviceManager([])).snapshot
+                self.stopped = False
+
+            def stop(self) -> None:
+                self.stopped = True
+
+        eng = _DummyEngine()
+        stub.engine = eng  # type: ignore[assignment]
+        key_none = stub._build_device_ui_key(None)
+        banner = DiagnosticBanner("warning", DeviceStatus.BUSY_IN_USE, "Device Busy", "Secondary busy")
+        key_banner = stub._build_device_ui_key(banner)
+        self.assertNotEqual(key_none, key_banner)
+
+        # _on_close() must still stop engine and destroy window when cfg.save() raises OSError
+        destroyed = [False]
+        tray_stopped = [False]
+        stub._tray = type("_T", (), {"stop": lambda _self: tray_stopped.__setitem__(0, True)})()  # type: ignore[assignment]
+        stub.destroy = lambda: destroyed.__setitem__(0, True)  # type: ignore[method-assign]
+        stub.cfg = type("_FailCfg", (), {"save": lambda _self: (_ for _ in ()).throw(PermissionError("locked"))})()  # type: ignore[assignment]
+        stub._on_close()
+        self.assertTrue(tray_stopped[0])
+        self.assertTrue(eng.stopped)
+        self.assertTrue(destroyed[0])
+
+    def test_wooting_sdk_backend_close_resets_probed_for_rediscovery(self) -> None:
+        sdk_client = FakeWootingSdkClient(
+            devices=[WootingSdkDeviceInfo(1, WOOTING_VID, 0x1312, "Wooting", "Wooting 60HE (SDK)")]
+        )
+        backend = WootingSdkBackend(client=sdk_client)
+        self.assertEqual(len(backend.discover()), 1)
+        self.assertEqual(sdk_client.init_calls, 1)
+
+        backend.close()
+        self.assertFalse(backend._probed)
+        self.assertFalse(backend.is_available)
+        self.assertEqual(sdk_client.uninit_calls, 1)
+
+        # Subsequent discover() must re-initialise and find devices again
+        descs_after = backend.discover()
+        self.assertEqual(len(descs_after), 1)
+        self.assertEqual(sdk_client.init_calls, 2)
 
 
 if __name__ == "__main__":

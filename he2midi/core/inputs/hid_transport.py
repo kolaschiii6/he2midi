@@ -69,5 +69,20 @@ class HidApiTransport:
         import hid
 
         dev = hid.device()
-        dev.open_path(path)
+        try:
+            dev.open_path(path)
+        except OSError as exc:
+            detail = ""
+            try:
+                err_fn = getattr(dev, "error", None)
+                if callable(err_fn):
+                    detail = str(err_fn() or "").strip()
+            except Exception:
+                detail = ""
+            if detail and detail.lower() not in str(exc).lower():
+                msg = f"{exc}: {detail}"
+                if exc.errno is not None:
+                    raise OSError(exc.errno, msg) from exc
+                raise OSError(msg) from exc
+            raise
         return dev

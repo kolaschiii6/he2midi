@@ -29,6 +29,7 @@ def build_stable_hid_device_id(info: HidDeviceInfo) -> str:
 
 def drain_stale_input(handle: HidHandle, report_size: int = 64, max_reads: int = 8) -> int:
     """Drain up to `max_reads` stale queued HID input reports without blocking."""
+    handle.set_nonblocking(True)
     drained = 0
     for _ in range(max_reads):
         if not handle.read(report_size, timeout_ms=0):

@@ -115,7 +115,7 @@ def build_drunkdeer_reply_chunks(
         if include_report_id:
             pkt = bytearray(64)
             pkt[0] = DRUNKDEER_REPORT_ID
-            pkt[1] = 0xB6
+            pkt[1] = 0xB7
             pkt[2] = 0x03
             pkt[3] = 0x01
             pkt[4] = n
@@ -123,7 +123,7 @@ def build_drunkdeer_reply_chunks(
             chunks.append(bytes(pkt))
         else:
             pkt = bytearray(63)
-            pkt[0] = 0xB6
+            pkt[0] = 0xB7
             pkt[1] = 0x03
             pkt[2] = 0x01
             pkt[3] = n

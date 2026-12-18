@@ -691,6 +691,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                         confirm = _read_key_blocking()
                         if confirm == "y":
                             AppConfig.delete()
+                            engine.release_active_midi()
                             cfg.reset_to_defaults()
                             engine.reset_state_after_config_reset()
                             engine.connect_midi()
@@ -715,7 +716,14 @@ def run_cli(argv: list[str] | None = None) -> int:
     finally:
         sys.stdout.write("\x1b[?25h\n")
         sys.stdout.flush()
-        cfg.save()
-        engine.stop()
-        print("Saved config and exited cleanly.")
+        saved = True
+        try:
+            engine.stop()
+        finally:
+            try:
+                cfg.save()
+            except OSError as exc:
+                saved = False
+                print(f"[WARN] Failed to save config: {exc}", file=sys.stderr)
+        print("Saved config and exited cleanly." if saved else "Exited cleanly (config save failed).")
     return 0

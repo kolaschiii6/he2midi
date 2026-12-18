@@ -59,8 +59,8 @@ class WootingV2Adapter(HidProtocolAdapter):
         return WootingV2Adapter()
 
     def initialize(self, handle: HidHandle) -> None:
-        # Keep blocking mode so push reads respect timeout_ms without spinning CPU.
-        handle.set_nonblocking(False)
+        # Non-blocking mode ensures timeout_ms=0 drains never block; timeout_ms > 0 still waits in hidapi.
+        handle.set_nonblocking(True)
         self._active_keys.clear()
 
     def parse_input_report(
@@ -154,7 +154,7 @@ class WootingV1Adapter(HidProtocolAdapter):
         return WootingV1Adapter()
 
     def initialize(self, handle: HidHandle) -> None:
-        handle.set_nonblocking(False)
+        handle.set_nonblocking(True)
         self._active_keys.clear()
 
     def parse_input_report(

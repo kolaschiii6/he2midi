@@ -45,6 +45,10 @@ class FakeHidHandle:
     def read(self, max_length: int, timeout_ms: int = 0) -> list[int]:
         if self.closed:
             raise OSError("HID handle is closed")
+        if timeout_ms == 0 and not self.nonblocking:
+            raise AssertionError(
+                "Blocking hidapi read(timeout_ms=0) waits indefinitely when nonblocking=False"
+            )
         self.read_timeouts.append(timeout_ms)
         if not self._read_queue:
             return []

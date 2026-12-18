@@ -746,3 +746,4 @@ class WootingSdkBackend(AnalogInputBackend):
     def close(self) -> None:
         self._client.uninitialise()
         self._available = False
+        self._probed = False

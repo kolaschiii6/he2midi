@@ -476,7 +476,10 @@ class He2MidiApp(ctk.CTk):
         self._save_debounce_after_id = None
         if self._closing:
             return
-        self.cfg.save()
+        try:
+            self.cfg.save()
+        except OSError:
+            pass
 
     def _apply_window_icon(self) -> None:
         photo = _apply_window_icon(self, is_closed=lambda: self._closing)
@@ -1022,6 +1025,26 @@ class He2MidiApp(ctk.CTk):
         else:
             self._set_status("No loopMIDI port selected. Choose a port or open loopMIDI.")
 
+    def _build_device_ui_key(self, banner: DiagnosticBanner | None) -> tuple:
+        snap = self.engine.snapshot
+        binding = self.cfg.active_binding
+        banner_key = (banner.status, banner.title, banner.message) if banner is not None else None
+        return (
+            snap.input_connected,
+            snap.device_id,
+            snap.device_name,
+            snap.protocol_id,
+            snap.input_tier,
+            snap.transport_mode,
+            snap.device_status,
+            snap.status_message,
+            snap.key_label,
+            binding.source.use_custom_range,
+            binding.source.raw_min,
+            binding.source.raw_max,
+            banner_key,
+        )
+
     def _update_input_bar_and_banner(self) -> None:
         snap = self.engine.snapshot
         binding = self.cfg.active_binding
@@ -1079,20 +1102,7 @@ class He2MidiApp(ctk.CTk):
                 self.diagnostic_banner_btn.grid_forget()
             self.diagnostic_banner.grid(row=3, column=0, columnspan=3, sticky="ew", padx=14, pady=(0, 6))
 
-        self._last_device_ui_key = (
-            snap.input_connected,
-            snap.device_id,
-            snap.device_name,
-            snap.protocol_id,
-            snap.input_tier,
-            snap.transport_mode,
-            snap.device_status,
-            snap.status_message,
-            snap.key_label,
-            binding.source.use_custom_range,
-            binding.source.raw_min,
-            binding.source.raw_max,
-        )
+        self._last_device_ui_key = self._build_device_ui_key(banner)
 
     # -------------------------------------------------------------- Sync & Loop
     def _sync_ui_from_config(self) -> None:
@@ -1135,20 +1145,7 @@ class He2MidiApp(ctk.CTk):
 
         snap = self.engine.snapshot
         binding = self.cfg.active_binding
-        ui_key = (
-            snap.input_connected,
-            snap.device_id,
-            snap.device_name,
-            snap.protocol_id,
-            snap.input_tier,
-            snap.transport_mode,
-            snap.device_status,
-            snap.status_message,
-            snap.key_label,
-            binding.source.use_custom_range,
-            binding.source.raw_min,
-            binding.source.raw_max,
-        )
+        ui_key = self._build_device_ui_key(self.engine.get_diagnostic_banner())
         if ui_key != self._last_device_ui_key:
             self._update_input_bar_and_banner()
 
@@ -1342,6 +1339,8 @@ class He2MidiApp(ctk.CTk):
         self._set_status("Scanning and reconnecting input devices...")
 
         def _worker() -> None:
+            if self._closing:
+                return
             ok = self.engine.reconnect_inputs(force_reset_unhealthy=True)
             self._enqueue_ui(lambda: self._on_reconnect_done(ok))
 
@@ -1402,6 +1401,8 @@ class He2MidiApp(ctk.CTk):
         self._set_status("Calibrating full travel range: press switch all the way down & release (4s)...")
 
         def _worker() -> None:
+            if self._closing:
+                return
             ok, msg = self.engine.calibrate_range(duration_sec=4.0)
             self._enqueue_ui(lambda: self._on_calibrate_done(ok, msg))
 
@@ -1462,6 +1463,7 @@ class He2MidiApp(ctk.CTk):
 
         self._cancel_debounced_save()
         AppConfig.delete()
+        self.engine.release_active_midi()
         self.cfg.reset_to_defaults()
         self.engine.reset_state_after_config_reset()
         self.preset_var.set("Custom")
@@ -1488,10 +1490,18 @@ class He2MidiApp(ctk.CTk):
                 self._bind_dialog._on_cancel()
             except Exception:
                 pass
-        self._tray.stop()
-        self.cfg.save()
-        self.engine.stop()
-        self.destroy()
+        try:
+            self._tray.stop()
+        except Exception:
+            pass
+        try:
+            self.engine.stop()
+        finally:
+            try:
+                self.cfg.save()
+            except OSError:
+                pass
+            self.destroy()
 
 
 def run_gui(reset_config: bool = False, no_wooting_sdk: bool = False) -> None:

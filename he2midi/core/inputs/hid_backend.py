@@ -27,6 +27,20 @@ from .hid_protocols import HID_PROTOCOL_ADAPTERS, HidProtocolAdapter
 from .hid_transport import HidApiTransport, HidHandle, HidTransport
 
 
+def _linux_usb_dev_path(path_str: str) -> str | None:
+    """Convert a hidapi libusb path ('bus:addr:if') to '/dev/bus/usb/<bus>/<addr>'."""
+    parts = path_str.split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        bus = int(parts[0], 16)
+        addr = int(parts[1], 16)
+        int(parts[2], 16)
+    except ValueError:
+        return None
+    return f"/dev/bus/usb/{bus:03d}/{addr:03d}"
+
+
 def _is_hid_permission_error(path_bytes: bytes, exc: BaseException, platform: str) -> bool:
     """Classify HID open failures caused by missing OS permissions rather than WebHID locks."""
     if isinstance(exc, PermissionError):
@@ -37,15 +51,38 @@ def _is_hid_permission_error(path_bytes: bytes, exc: BaseException, platform: st
 
     msg = str(exc).lower()
     if platform.startswith("linux"):
-        if "permission" in msg:
+        if any(
+            tok in msg
+            for tok in (
+                "permission",
+                "access denied",
+                "libusb_error_access",
+                "not permitted",
+                "eacces",
+                "eperm",
+            )
+        ):
             return True
         path_str = path_bytes.decode("utf-8", errors="ignore")
         if path_str and os.path.exists(path_str) and not os.access(path_str, os.R_OK | os.W_OK):
             return True
+        usb_path = _linux_usb_dev_path(path_str)
+        if usb_path and os.path.exists(usb_path) and not os.access(usb_path, os.R_OK | os.W_OK):
+            return True
         return False
 
     if platform == "darwin":
-        return "open failed" in msg or "not permitted" in msg or "permission" in msg
+        return any(
+            tok in msg
+            for tok in (
+                "not permitted",
+                "permission",
+                "privilege",
+                "input monitoring",
+                "e00002e2",
+                "access denied",
+            )
+        )
 
     return False
 
@@ -291,7 +328,19 @@ class HidDeviceSession(DeviceSession):
         )
         if result.responded or result.samples:
             self._consecutive_misses = 0
-            if self._status == DeviceStatus.BUSY_IN_USE:
+            if result.responded and self._status != DeviceStatus.READY:
+                override = self._adapter.initial_status_override()
+                if override is not None:
+                    new_status, new_msg = override
+                    self._descriptor = replace(
+                        self._descriptor,
+                        status=new_status,
+                        status_message=new_msg,
+                    )
+                    self._set_status(new_status, new_msg)
+                elif self._status == DeviceStatus.BUSY_IN_USE:
+                    self._set_status(self._descriptor.status, self._descriptor.status_message)
+            elif self._status == DeviceStatus.BUSY_IN_USE:
                 self._set_status(self._descriptor.status, self._descriptor.status_message)
             if result.samples and self._on_samples is not None:
                 self._on_samples(result.samples)

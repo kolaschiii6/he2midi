@@ -23,7 +23,16 @@ from .base import HidProtocolAdapter, build_stable_hid_device_id, emit_released_
 RAZER_VID = 0x1532
 RAZER_ANALOG_USAGE_PAGE = 0x0001
 # Standard Generic Desktop usages that never carry Razer analog reports.
-_RAZER_EXCLUDED_GENERIC_DESKTOP_USAGES = frozenset({0x0006, 0x0007, 0x0080})
+_RAZER_EXCLUDED_GENERIC_DESKTOP_USAGES = frozenset({
+    0x0001,  # Pointer
+    0x0002,  # Mouse
+    0x0004,  # Joystick
+    0x0005,  # Gamepad
+    0x0006,  # Keyboard
+    0x0007,  # Keypad
+    0x0008,  # Multi-axis Controller
+    0x0080,  # System Control
+})
 
 RAZER_REPORT_ID_V2 = 7
 RAZER_REPORT_ID_V3 = 11
@@ -317,7 +326,7 @@ class RazerHidAdapter(HidProtocolAdapter):
         )
 
     def initialize(self, handle: HidHandle) -> None:
-        handle.set_nonblocking(False)
+        handle.set_nonblocking(True)
         self._active_keys.clear()
 
     def parse_input_report(

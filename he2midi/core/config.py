@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -359,7 +360,14 @@ class AppConfig:
                 json.dump(self.to_dict(), fh, indent=2)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp_path, target)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, target)
+                    break
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) not in (5, 32) or attempt == 4:
+                        raise
+                    time.sleep(0.015)
             tmp_path = None
         finally:
             if tmp_path is not None:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "he2midi"
-version = "0.2.0"
+version = "0.2.1"
 description = "Lightweight Windows tool that converts Hall Effect magnetic switch travel into customizable 0-127 MIDI CC signals."
 readme = "README.md"
 license = { file = "LICENSE" }

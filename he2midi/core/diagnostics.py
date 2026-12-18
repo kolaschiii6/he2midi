@@ -268,6 +268,16 @@ def build_diagnostic_banner(
     )
 
 
+def _descriptor_phys_key(desc: InputDeviceDescriptor | None) -> tuple[str, int, int, str] | None:
+    if desc is None or desc.backend != "hid" or not desc.vendor_id or not desc.product_id:
+        return None
+    base_did = desc.device_id.partition("#")[0]
+    parts = base_did.split(":", 3)
+    tail = parts[3] if len(parts) == 4 else ""
+    serial = "" if (tail.startswith("if") and tail[2:].lstrip("-").isdigit()) else tail
+    return (desc.backend, desc.vendor_id, desc.product_id, serial)
+
+
 def select_primary_diagnostic(
     descriptors: Sequence[InputDeviceDescriptor],
     statuses: dict[str, tuple[DeviceStatus, str]],
@@ -278,6 +288,13 @@ def select_primary_diagnostic(
 ) -> DiagnosticBanner | None:
     """Pick the highest-priority actionable banner across active and discovered devices."""
     desc_by_id = {d.device_id: d for d in descriptors}
+    ready_phys_keys: set[tuple[str, int, int, str]] = set()
+    for d in descriptors:
+        eff_st = statuses.get(d.device_id, (d.status, ""))[0]
+        if eff_st == DeviceStatus.READY:
+            pkey = _descriptor_phys_key(d)
+            if pkey is not None:
+                ready_phys_keys.add(pkey)
 
     def _make_banner(st: DeviceStatus, msg: str, desc: InputDeviceDescriptor | None) -> DiagnosticBanner | None:
         return build_diagnostic_banner(
@@ -308,6 +325,13 @@ def select_primary_diagnostic(
         st, msg = statuses.get(did, fallback)
         # Don't spam an unrelated unsupported board banner if the user already has a healthy active HE device
         if active_connected and st == DeviceStatus.UNSUPPORTED_HARDWARE:
+            continue
+        # Suppress sibling BUSY/NEEDS_VENDOR_SOFTWARE diagnostics when a sibling collection is READY
+        if (
+            st in (DeviceStatus.BUSY_IN_USE, DeviceStatus.NEEDS_VENDOR_SOFTWARE)
+            and (pkey := _descriptor_phys_key(desc)) is not None
+            and pkey in ready_phys_keys
+        ):
             continue
         banner = _make_banner(st, msg, desc)
         if banner is not None:

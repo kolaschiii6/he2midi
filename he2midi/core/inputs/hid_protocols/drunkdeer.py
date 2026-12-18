@@ -21,6 +21,7 @@ from .base import (
 DRUNKDEER_VID = 0x352D
 DRUNKDEER_USAGE_PAGE = 0xFF00
 DRUNKDEER_REPORT_ID = 0x04
+DRUNKDEER_REPLY_OPCODE = 0xB7
 DRUNKDEER_MAX_TRAVEL = 40.0
 DRUNKDEER_CHUNK_PAYLOAD_LEN = 59  # 64 - 5 bytes per chunk (3 chunks = 177 matrix positions)
 
@@ -147,9 +148,9 @@ def drunkdeer_index_to_key_id(matrix_index: int) -> str:
 
 
 def _extract_chunk(packet: bytes | list[int]) -> tuple[int, bytes] | None:
-    """Extract (chunk_index, 59-byte payload) from a 64-byte Report ID 0x04 packet."""
+    """Extract (chunk_index, 59-byte payload) from a 64-byte Report ID 0x04, opcode 0xB7 packet."""
     raw = bytes(packet)
-    if len(raw) >= 64 and raw[0] == DRUNKDEER_REPORT_ID:
+    if len(raw) >= 64 and raw[0] == DRUNKDEER_REPORT_ID and raw[1] == DRUNKDEER_REPLY_OPCODE:
         chunk_idx = raw[4]
         if 0 <= chunk_idx <= 2:
             return chunk_idx, raw[5:64]
