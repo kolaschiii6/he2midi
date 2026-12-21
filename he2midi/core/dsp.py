@@ -22,6 +22,13 @@ class DspOutput:
     gate_changed: bool
 
 
+def clamp_unit(value: float) -> float:
+    """Clamp to 0.0-1.0. NaN (a corrupt sample) maps to 0.0, never to full travel."""
+    if math.isnan(value):
+        return 0.0
+    return max(0.0, min(1.0, value))
+
+
 class PedalDSP:
     """Transforms raw analog travel into smooth, jitter-free 0-127 MIDI CC."""
 
@@ -56,7 +63,7 @@ class PedalDSP:
 
     def process(self, raw_norm: float, dt: float, now: float) -> DspOutput:
         """Process a normalized 0.0-1.0 input sample and return MIDI CC + optional Gate CC."""
-        physical_travel = max(0.0, min(1.0, float(raw_norm)))
+        physical_travel = clamp_unit(float(raw_norm))
 
         # Clamp dt to protect EMA & release damping against sleep/resume spikes
         dt_eff = max(_DT_MIN, min(_DT_MAX, float(dt))) if dt > 0.0 else 0.0

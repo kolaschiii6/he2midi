@@ -12,7 +12,7 @@ from typing import Callable, Iterator
 
 from .config import AppConfig, BindingConfig, DeviceBindingRef
 from .diagnostics import DiagnosticBanner, infer_backend_tier, select_primary_diagnostic
-from .dsp import PedalDSP
+from .dsp import PedalDSP, clamp_unit
 from .inputs.base import (
     AnalogSample,
     DeviceStatus,
@@ -910,8 +910,8 @@ class MidiEngine:
         src = binding.source
         if src.use_custom_range and src.raw_max > src.raw_min:
             span = max(1e-6, src.raw_max - src.raw_min)
-            return max(0.0, min(1.0, (sample.raw_value - src.raw_min) / span))
-        return max(0.0, min(1.0, sample.normalized))
+            return clamp_unit((sample.raw_value - src.raw_min) / span)
+        return clamp_unit(sample.normalized)
 
     def tick(self, now: float | None = None) -> None:
         """Advance engine DSP and MIDI output by one tick (callable directly in virtual-clock tests)."""
