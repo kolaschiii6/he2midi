@@ -43,6 +43,12 @@ class TestPedalDSP(unittest.TestCase):
         self.assertEqual(out1.cc_value, 127)
         self.assertAlmostEqual(out1.normalized_travel, 1.0)
 
+    def test_nan_sample_is_treated_as_released_not_full_travel(self) -> None:
+        dsp = self._make_dsp()
+        out = dsp.process(float("nan"), dt=0.002, now=0.0)
+        self.assertEqual(out.cc_value, 0)
+        self.assertAlmostEqual(out.normalized_travel, 0.0)
+
     def test_physical_travel_independent_of_curve_and_invert(self) -> None:
         """normalized_travel must always reflect linear physical travel, never the curve."""
         for curve in ("linear", "exp", "log", "s_curve"):
